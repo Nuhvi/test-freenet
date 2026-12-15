@@ -1,4 +1,5 @@
 /target
 /contract/target
 /contract/build
+/.freenet-writer
 /.freenet-reader

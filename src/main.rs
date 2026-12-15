@@ -24,7 +24,7 @@
 
 use std::io::Write as _;
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -43,15 +43,20 @@ use tokio_tungstenite::connect_async;
 const WS_PATH: &str = "/v1/contract/command?encodingProtocol=native";
 const DEFAULT_PORT: u16 = 7509;
 const DEFAULT_READER_PORT: u16 = 7510;
+const DEFAULT_WRITER_NETWORK_PORT: u16 = 60340;
+const DEFAULT_READER_NETWORK_PORT: u16 = 60341;
+const WRITER_DIR: &str = ".freenet-writer";
 const READER_DIR: &str = ".freenet-reader";
 
 // ── Node connection ──────────────────────────────────────────────────────────
 
 async fn connect(port: u16) -> Result<WebApi> {
     let url = format!("ws://127.0.0.1:{port}{WS_PATH}");
-    let (ws, _resp) = connect_async(&url)
-        .await
-        .with_context(|| format!("connecting to {url} (is the node running?)"))?;
+    let (ws, _resp) = connect_async(&url).await.with_context(|| {
+        format!(
+            "connecting to {url} (is a Freenet node running on :{port}?              start the Freenet desktop app, or run `freenet network`)"
+        )
+    })?;
     Ok(WebApi::start(ws))
 }
 
@@ -238,7 +243,7 @@ async fn print_diagnostics(api: &mut WebApi, key: Option<ContractKey>) -> Result
     Ok(())
 }
 
-// ── Reader node (a second, cache-empty peer) ─────────────────────────────────
+// ── Local node management (auto-provision for the demo) ─────────────────────
 
 fn tcp_up(port: u16) -> bool {
     TcpStream::connect_timeout(
@@ -249,77 +254,132 @@ fn tcp_up(port: u16) -> bool {
 }
 
 fn pick_freenet() -> Option<PathBuf> {
+    if let Some(v) = std::env::var_os("FREENET_BIN") {
+        let p = PathBuf::from(v);
+        if p.exists() {
+            return Some(p);
+        }
+    }
     for c in [
         "/Applications/Freenet.app/Contents/MacOS/freenet-bin",
         "/usr/local/bin/freenet",
+        "/opt/homebrew/bin/freenet",
     ] {
         let p = PathBuf::from(c);
         if p.exists() {
             return Some(p);
         }
     }
-    std::env::var_os("FREENET_BIN").map(PathBuf::from)
+    // Fall back to `freenet` on PATH.
+    Command::new("which")
+        .arg("freenet")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            let p = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if p.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(p))
+            }
+        })
 }
 
-fn start_reader(port: u16) -> Result<()> {
+fn freenet_install_hint() -> String {
+    "No running Freenet node was found and no `freenet` binary is installed.\n\
+     Install Freenet (desktop app or the `freenet` CLI), then re-run this command.\n\
+     - Desktop app: https://freenet.org\n\
+     - Or install the CLI and make sure `freenet` is on PATH (or set FREENET_BIN=/path/to/freenet)"
+        .to_string()
+}
+
+struct ManagedNode {
+    name: String,
+    port: u16,
+    dir: PathBuf,
+    /// true if we spawned it (so we should stop it)
+    owned: bool,
+}
+
+impl ManagedNode {
+    fn stop(&self) {
+        if !self.owned {
+            return;
+        }
+        let pidf = self.dir.join("pid");
+        if let Ok(s) = std::fs::read_to_string(&pidf) {
+            let pid: u32 = s.trim().parse().unwrap_or(0);
+            if pid != 0 {
+                let _ = Command::new("kill").arg(pid.to_string()).status();
+                eprintln!("stopped {} node (pid {pid}) on :{}", self.name, self.port);
+            }
+        }
+        let _ = std::fs::remove_file(&pidf);
+    }
+}
+
+fn start_node(name: &str, port: u16, network_port: u16, dir: &Path) -> Result<()> {
     if tcp_up(port) {
-        println!("reader already up on :{port}");
         return Ok(());
     }
-    let bin = pick_freenet().ok_or_else(|| {
-        anyhow!("could not find the freenet binary (set FREENET_BIN=/path/to/freenet)")
-    })?;
-    let root = PathBuf::from(READER_DIR);
-    std::fs::create_dir_all(root.join("config"))?;
-    std::fs::create_dir_all(root.join("data"))?;
-    std::fs::create_dir_all(root.join("logs"))?;
+    let bin = pick_freenet().ok_or_else(|| anyhow!(freenet_install_hint()))?;
+    std::fs::create_dir_all(dir.join("config"))?;
+    std::fs::create_dir_all(dir.join("data"))?;
+    std::fs::create_dir_all(dir.join("logs"))?;
+    // If a previous managed node left a stale pid and the port is free, forget it.
+    if let Ok(s) = std::fs::read_to_string(dir.join("pid")) {
+        if s.trim().parse::<u32>().unwrap_or(0) != 0 {
+            let _ = std::fs::remove_file(dir.join("pid"));
+        }
+    }
 
+    eprintln!("starting {name} Freenet node on ws :{port} (network :{network_port}) using {} ...", bin.display());
+    let stdout_path = dir.join("stdout.log");
+    let stdout_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&stdout_path)
+        .with_context(|| format!("opening {}", stdout_path.display()))?;
+    let stderr_file = stdout_file
+        .try_clone()
+        .with_context(|| format!("cloning {}", stdout_path.display()))?;
     let child = Command::new(&bin)
         .arg("network")
         .arg("--config-dir")
-        .arg(root.join("config"))
+        .arg(dir.join("config"))
         .arg("--data-dir")
-        .arg(root.join("data"))
+        .arg(dir.join("data"))
         .arg("--log-dir")
-        .arg(root.join("logs"))
+        .arg(dir.join("logs"))
         .arg("--ws-api-port")
         .arg(port.to_string())
         .arg("--network-port")
-        .arg("60338")
+        .arg(network_port.to_string())
         .arg("--log-level")
         .arg("info")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
         .spawn()
         .with_context(|| format!("spawning {}", bin.display()))?;
-    std::fs::write(root.join("pid"), child.id().to_string())?;
-    println!("started reader node (pid {}) on :{port}", child.id());
+    std::fs::write(dir.join("pid"), child.id().to_string())?;
 
-    for _ in 0..30 {
+    let mut child = child;
+    for _ in 0..45 {
+        if let Some(status) = child.try_wait().ok().flatten() {
+            bail!("{name} node exited ({status}) before its API came up; see {}", stdout_path.display());
+        }
         if tcp_up(port) {
+            eprintln!("{name} node is up (pid {}).", child.id());
             return Ok(());
         }
         std::thread::sleep(Duration::from_secs(1));
     }
-    bail!("reader did not come up on :{port}")
+    bail!("{name} node did not come up on :{port} (see {} and logs in {})", stdout_path.display(), dir.join("logs").display())
 }
 
-fn stop_reader() -> Result<()> {
-    let pidf = PathBuf::from(READER_DIR).join("pid");
-    if let Ok(s) = std::fs::read_to_string(&pidf) {
-        let pid: u32 = s.trim().parse().unwrap_or(0);
-        if pid != 0 {
-            let _ = Command::new("kill").arg(pid.to_string()).status();
-            println!("stopped reader (pid {pid})");
-            return Ok(());
-        }
-    }
-    println!("no reader pid recorded");
-    Ok(())
-}
-
-async fn reader_peer_count(port: u16) -> usize {
+async fn peer_count(port: u16) -> usize {
     let Ok(mut api) = connect(port).await else {
         return 0;
     };
@@ -329,18 +389,109 @@ async fn reader_peer_count(port: u16) -> usize {
     }
 }
 
-async fn ensure_reader(port: u16) -> Result<()> {
-    if !tcp_up(port) {
-        eprintln!("reader node not running on :{port}; starting one ...");
-        start_reader(port)?;
-    }
-    // Wait until it has actually joined the network (a few connections).
-    for _ in 0..60 {
-        if reader_peer_count(port).await >= 3 {
-            return Ok(());
+async fn wait_for_network(name: &str, port: u16) -> Result<()> {
+    let mut last = 0usize;
+    for i in 0..120 {
+        let n = peer_count(port).await;
+        last = n;
+        if n >= 1 {
+            // give it a brief moment to settle, but don't block too long
+            if n >= 3 || i >= 15 {
+                eprintln!("{name} node joined the network ({n} peers).");
+                return Ok(());
+            }
+        }
+        if i % 10 == 0 {
+            eprintln!("  ... waiting for {name} node to join the network ({n} peers so far)");
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
+    eprintln!("warning: {name} node has only {last} peer(s) so far; continuing anyway.");
+    Ok(())
+}
+
+fn stop_managed_node(name: &str, dir: &Path) {
+    let pidf = dir.join("pid");
+    if let Ok(s) = std::fs::read_to_string(&pidf) {
+        let pid: u32 = s.trim().parse().unwrap_or(0);
+        if pid != 0 {
+            let _ = Command::new("kill").arg(pid.to_string()).status();
+            // wait briefly for port to free
+            for _ in 0..20 {
+                if !pid_alive(pid) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            eprintln!("stopped previous {name} node (pid {pid})");
+        }
+        let _ = std::fs::remove_file(&pidf);
+    }
+}
+
+fn pid_alive(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+async fn ensure_node(name: &str, port: u16, network_port: u16, dir: &str, fresh: bool) -> Result<ManagedNode> {
+    let dirp = PathBuf::from(dir);
+    if tcp_up(port) {
+        // If it's a node we previously started and we want a fresh cache, restart it.
+        let owned_pid = std::fs::read_to_string(dirp.join("pid"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&pid| pid != 0);
+        if fresh && owned_pid.is_some() {
+            eprintln!("{name} node: restarting managed node on :{port} for a clean cache ...");
+            stop_managed_node(name, &dirp);
+            // Start entirely from scratch: config caches ports, data holds cache/keys.
+            let _ = std::fs::remove_dir_all(&dirp);
+        } else {
+            if fresh {
+                eprintln!("{name} node: using existing node on :{port} (not managed by this tool; cache may not be empty)");
+            } else {
+                eprintln!("{name} node: using existing node on :{port}");
+            }
+            return Ok(ManagedNode {
+                name: name.to_string(),
+                port,
+                dir: dirp,
+                owned: false,
+            });
+        }
+    }
+    if fresh {
+        // Start from scratch for a genuinely cold fetch (config caches ports; data holds cache/keys).
+        let _ = std::fs::remove_dir_all(&dirp);
+    }
+    start_node(name, port, network_port, &dirp)?;
+    wait_for_network(name, port).await?;
+    Ok(ManagedNode {
+        name: name.to_string(),
+        port,
+        dir: dirp,
+        owned: true,
+    })
+}
+
+fn stop_node_dir(dir: &str, name: &str) -> Result<()> {
+    let pidf = PathBuf::from(dir).join("pid");
+    if let Ok(s) = std::fs::read_to_string(&pidf) {
+        let pid: u32 = s.trim().parse().unwrap_or(0);
+        if pid != 0 && pid_alive(pid) {
+            let _ = Command::new("kill").arg(pid.to_string()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+            println!("stopped {name} node (pid {pid})");
+        } else if pid != 0 {
+            println!("{name} node (pid {pid}) was not running");
+        }
+        let _ = std::fs::remove_file(&pidf);
+        return Ok(());
+    }
+    println!("no {name} pid recorded");
     Ok(())
 }
 
@@ -401,8 +552,20 @@ async fn cmd_peers(port: u16) -> Result<()> {
     match send_query(&mut api, NodeQuery::ConnectedPeers).await? {
         QueryResponse::ConnectedPeers { peers } => {
             println!("{:<18} {}", "PEER ID", "ADDRESS");
+            let mut ips = Vec::new();
             for (id, addr) in peers {
+                ips.push(peer_ip(&addr));
                 println!("{:<18} {}", id, addr as SocketAddr);
+            }
+            ips.sort();
+            ips.dedup();
+            if !ips.is_empty() {
+                println!();
+                println!("peer IPs ({} unique): {}", ips.len(), ips.join(", "));
+                match ipinfo_map_link(&ips) {
+                    Some(url) => println!("map: {url}"),
+                    None => println!("map: (could not generate ipinfo.io map link; curl/network unavailable or rate-limited)"),
+                }
             }
         }
         _ => bail!("unexpected response to peers query"),
@@ -410,14 +573,84 @@ async fn cmd_peers(port: u16) -> Result<()> {
     Ok(())
 }
 
-/// `prove`: create + update on the writer node, then fetch from a *fresh* reader
-/// node (its own empty data dir) and show where it came from — the cold-lookup
-/// then subsequent-lookup shape of the mainline DHT examples.
-async fn cmd_prove(writer: u16, reader: u16, ns: &str) -> Result<()> {
+fn peer_ip(addr: &SocketAddr) -> String {
+    addr.ip().to_string()
+}
+
+fn ipinfo_map_link(ips: &[String]) -> Option<String> {
+    if ips.is_empty() {
+        return None;
+    }
+    // Best-effort: POST the IP list to ipinfo and extract the map URL.
+    // Equivalent to: cat ipList | curl -s -XPOST --data-binary @- "https://ipinfo.io/tools/map?cli=1"
+    let mut child = Command::new("curl")
+        .args([
+            "-s",
+            "-XPOST",
+            "--data-binary",
+            "@-",
+            "https://ipinfo.io/tools/map?cli=1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        for ip in ips {
+            let _ = writeln!(stdin, "{ip}");
+        }
+    }
+    let out = child.wait_with_output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    // The endpoint may return JSON {"status":...,"reportUrl":"https://..."}, a bare URL,
+    // or a plain-text error like "Rate limit exceeded". Prefer the URL; if none, return None.
+    for token in text.split(|c: char| c == '"' || c.is_whitespace() || c == '<' || c == '>') {
+        let t = token.trim().trim_end_matches([',', ';', '}']);
+        if t.starts_with("https://") && t.contains("ipinfo.io") {
+            return Some(t.to_string());
+        }
+    }
+    for token in text.split(|c: char| c == '"' || c.is_whitespace() || c == '<' || c == '>') {
+        let t = token.trim().trim_end_matches([',', ';', '}']);
+        if t.starts_with("https://") {
+            return Some(t.to_string());
+        }
+    }
+    None
+}
+
+fn print_peers(label: &str, peers: &[(String, SocketAddr)]) {
+    println!("{label}");
+    if peers.is_empty() {
+        println!("    (none)");
+        return;
+    }
+    for (pid, addr) in peers.iter().take(12) {
+        println!("    - {pid:<18} {addr}");
+    }
+    if peers.len() > 12 {
+        println!("    ... ({} more)", peers.len() - 12);
+    }
+}
+
+/// `prove`: end-to-end demo. Publishes + updates a contract, then cold-fetches it
+/// from a FRESH node with an empty cache, showing the network peer IPs involved.
+///
+/// Auto-provisions local nodes if needed (reuses an already-running node on the port;
+/// otherwise starts one, if the `freenet` binary is available). Only nodes started by
+/// this command are stopped at the end (unless `keep_nodes` is true).
+async fn cmd_prove(writer_port: u16, reader_port: u16, ns: &str, keep_nodes: bool) -> Result<()> {
+    // Resolve writer: reuse existing node, else auto-start one.
+    let writer = ensure_node("writer", writer_port, DEFAULT_WRITER_NETWORK_PORT, WRITER_DIR, false).await?;
+
     println!("╔══════════════════════════════════════════════════════════════╗");
-    println!("  STEP 1 — writer node :{writer} creates + updates a fresh contract");
+    println!("  STEP 1 — publish + update on the writer node :{writer_port}");
     println!("╚══════════════════════════════════════════════════════════════╝");
-    let mut w = connect(writer).await?;
+    let mut w = connect(writer_port).await?;
     let key = put_on(&mut w, Some(ns), br#"{"proof":"initial state"}"#).await?;
     let id = key.encoded_contract_id();
     println!("  contract id  : {id}");
@@ -428,12 +661,25 @@ async fn cmd_prove(writer: u16, reader: u16, ns: &str) -> Result<()> {
     println!("  waiting for the update to propagate ...");
     tokio::time::sleep(Duration::from_secs(4)).await;
 
+    // Snapshot the writer's connected peers (the peers in its ring at publish time).
+    let mut writer_peers: Vec<(String, SocketAddr)> = Vec::new();
+    if let QueryResponse::ConnectedPeers { peers } =
+        send_query(&mut w, NodeQuery::ConnectedPeers).await?
+    {
+        writer_peers = peers;
+    }
+    print_peers(
+        "  writer ring peers (publish/replication context):",
+        &writer_peers,
+    );
+
     println!();
     println!("╔══════════════════════════════════════════════════════════════╗");
-    println!("  STEP 2 — a FRESH reader node :{reader} (empty data dir) fetches it");
+    println!("  STEP 2 — cold GET from a FRESH reader node :{reader_port} (empty cache)");
     println!("╚══════════════════════════════════════════════════════════════╝");
-    ensure_reader(reader).await?;
-    let mut r = connect(reader).await?;
+    // Fresh reader: start/restart a managed reader with an empty cache so the GET is real.
+    let reader = ensure_node("reader", reader_port, DEFAULT_READER_NETWORK_PORT, READER_DIR, true).await?;
+    let mut r = connect(reader_port).await?;
 
     let t = Instant::now();
     let (_rk, cold) = get_on(&mut r, parse_id(&id)?).await?;
@@ -444,11 +690,32 @@ async fn cmd_prove(writer: u16, reader: u16, ns: &str) -> Result<()> {
         String::from_utf8_lossy(cold.as_ref())
     );
 
-    // Where did it come from? Show the reader's ring (the peers it fetched over).
-    if let QueryResponse::ConnectedPeers { peers } = send_query(&mut r, NodeQuery::ConnectedPeers).await? {
-        println!("  reader ring (peers it fetched over):");
-        for (pid, addr) in peers.iter().take(6) {
-            println!("    - {pid:<18} {addr}");
+    // The reader's connected peers are the ring it used to locate/fetch the contract.
+    let mut reader_peers: Vec<(String, SocketAddr)> = Vec::new();
+    if let QueryResponse::ConnectedPeers { peers } =
+        send_query(&mut r, NodeQuery::ConnectedPeers).await?
+    {
+        reader_peers = peers;
+    }
+    print_peers(
+        "  reader ring peers (recovered over network via these peers):",
+        &reader_peers,
+    );
+
+    // Best-effort ipinfo map of all peer IPs involved.
+    let mut ips: Vec<String> = writer_peers
+        .iter()
+        .map(|(_, a)| peer_ip(a))
+        .chain(reader_peers.iter().map(|(_, a)| peer_ip(a)))
+        .collect();
+    ips.sort();
+    ips.dedup();
+    if !ips.is_empty() {
+        println!();
+        println!("  peer IPs ({} unique): {}", ips.len(), ips.join(", "));
+        match ipinfo_map_link(&ips) {
+            Some(url) => println!("  map: {url}"),
+            None => println!("  map: (could not generate ipinfo.io map link; curl/network unavailable or rate-limited)"),
         }
     }
 
@@ -468,6 +735,16 @@ async fn cmd_prove(writer: u16, reader: u16, ns: &str) -> Result<()> {
     println!();
     println!("Verified: created + updated on the writer, then retrieved from the");
     println!("network by a peer that had no copy of it.  contract id: {id}");
+    println!("Note: the Freenet client API does not expose which single peer served a GET,");
+    println!("so the IPs shown are the writer/reader ring peers (publish + fetch context).");
+
+    if keep_nodes {
+        eprintln!("keeping nodes running (--keep-nodes).");
+    } else {
+        // Stop only nodes we started.
+        reader.stop();
+        writer.stop();
+    }
     Ok(())
 }
 
@@ -475,19 +752,18 @@ async fn cmd_prove(writer: u16, reader: u16, ns: &str) -> Result<()> {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: test-freenet [--port P] [--reader P] <command> [args]\n\
+        "usage: test-freenet [--port P] [--reader P] [--keep-nodes] <command> [args]\n\
          \n\
          commands:\n\
-         \x20 build                          compile the contract WASM\n\
+         \x20 prove [NAMESPACE]              end-to-end demo (auto-starts local nodes if needed)\n\
+         \x20 peers                          list connected peers (+ ipinfo map link)\n\
          \x20 put <JSON> [NAMESPACE]         publish initial state, prints contract id\n\
          \x20 get <ID>                       read state + short diagnostics\n\
-         \x20 rawget <ID>                    read state only\n\
          \x20 update <ID> <JSON>             merge upserts into the state\n\
-         \x20 peers                          list connected peers\n\
-         \x20 diag [ID]                      node/network/contract diagnostics\n\
-         \x20 prove [NAMESPACE]              create+update, then cold-fetch from a fresh node\n\
-         \x20 start-reader                   start the helper second node on :7510\n\
-         \x20 stop-reader                    stop the helper second node"
+         \x20 stop-nodes                     stop nodes started by this tool\n\
+         \n\
+         Needs Freenet installed (desktop app or `freenet` on PATH; or set FREENET_BIN).\n\
+         `prove` reuses a running node on :7509 if present, otherwise starts one."
     );
     std::process::exit(2);
 }
@@ -497,8 +773,9 @@ async fn main() -> Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mut port = DEFAULT_PORT;
     let mut reader = DEFAULT_READER_PORT;
+    let mut keep_nodes = false;
 
-    // Parse leading --port/--reader options.
+    // Parse leading options.
     loop {
         match args.first().map(String::as_str) {
             Some("--port") => {
@@ -508,6 +785,10 @@ async fn main() -> Result<()> {
             Some("--reader") => {
                 reader = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(reader);
                 args.drain(0..2);
+            }
+            Some("--keep-nodes") => {
+                keep_nodes = true;
+                args.remove(0);
             }
             _ => break,
         }
@@ -548,10 +829,16 @@ async fn main() -> Result<()> {
                 .first()
                 .cloned()
                 .unwrap_or_else(|| format!("proof-{}", unix_secs()));
-            cmd_prove(port, reader, &ns).await?;
+            cmd_prove(port, reader, &ns, keep_nodes).await?;
         }
-        "start-reader" => start_reader(reader)?,
-        "stop-reader" => stop_reader()?,
+        "start-reader" => {
+            ensure_node("reader", reader, DEFAULT_READER_NETWORK_PORT, READER_DIR, false).await?;
+            println!("reader node ready on :{reader}");
+        }
+        "stop-reader" | "stop-nodes" => {
+            stop_node_dir(READER_DIR, "reader")?;
+            stop_node_dir(WRITER_DIR, "writer")?;
+        }
         "help" | "-h" | "--help" => usage(),
         other => {
             eprintln!("unknown command: {other}\n");
