@@ -11,7 +11,14 @@ rustup target add wasm32-unknown-unknown
 cargo run -- prove
 ```
 
-That's it. `prove` reuses a running node if one exists, otherwise it starts and stops local nodes for you. It publishes a fresh contract, updates it, cold-fetches it from a second node with an empty cache, then fetches again from local cache. It prints the peer IDs/IPs involved and an ipinfo map link.
+That's it. `prove` reuses a running node if one exists, otherwise it starts and stops local nodes for you. It publishes a fresh contract, updates it, cold-fetches it from a second node with an empty cache, then fetches again from local cache.
+
+It prints the peer IDs/IPs and writes two IP lists: `.freenet-ips/all.txt` (all peers) and `.freenet-ips/data.txt` (best-effort data path). If ipinfo rate-limits this machine, generate the maps from your own IP:
+
+```bash
+curl -XPOST --data-binary @.freenet-ips/all.txt  "https://ipinfo.io/tools/map?cli=1"
+curl -XPOST --data-binary @.freenet-ips/data.txt "https://ipinfo.io/tools/map?cli=1"
+```
 
 Use `--keep-nodes` to leave auto-started nodes running; `cargo run -- stop-nodes` stops them.
 

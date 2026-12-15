@@ -47,6 +47,7 @@ const DEFAULT_WRITER_NETWORK_PORT: u16 = 60340;
 const DEFAULT_READER_NETWORK_PORT: u16 = 60341;
 const WRITER_DIR: &str = ".freenet-writer";
 const READER_DIR: &str = ".freenet-reader";
+const IP_LIST_DIR: &str = ".freenet-ips";
 
 // ── Node connection ──────────────────────────────────────────────────────────
 
@@ -241,6 +242,29 @@ async fn print_diagnostics(api: &mut WebApi, key: Option<ContractKey>) -> Result
     }
     println!("──────────────────────────────────────────────────────");
     Ok(())
+}
+
+/// Peer IDs the writer reports as interested in this contract. These are the
+/// closest thing to "peers that had the state" that the client API exposes.
+async fn contract_subscriber_ids(api: &mut WebApi, key: ContractKey) -> Vec<String> {
+    let config = NodeDiagnosticsConfig {
+        include_node_info: false,
+        include_network_info: false,
+        include_subscriptions: false,
+        contract_keys: vec![key],
+        include_system_metrics: false,
+        include_detailed_peer_info: false,
+        include_subscriber_peer_ids: true,
+    };
+    let Ok(QueryResponse::NodeDiagnostics(d)) =
+        send_query(api, NodeQuery::NodeDiagnostics { config }).await
+    else {
+        return Vec::new();
+    };
+    d.contract_states
+        .get(&key.encoded_contract_id())
+        .map(|s| s.subscriber_peer_ids.clone())
+        .unwrap_or_default()
 }
 
 // ── Local node management (auto-provision for the demo) ─────────────────────
@@ -557,15 +581,9 @@ async fn cmd_peers(port: u16) -> Result<()> {
                 ips.push(peer_ip(&addr));
                 println!("{:<18} {}", id, addr as SocketAddr);
             }
-            ips.sort();
-            ips.dedup();
             if !ips.is_empty() {
                 println!();
-                println!("peer IPs ({} unique): {}", ips.len(), ips.join(", "));
-                match ipinfo_map_link(&ips) {
-                    Some(url) => println!("map: {url}"),
-                    None => println!("map: (could not generate ipinfo.io map link; curl/network unavailable or rate-limited)"),
-                }
+                print_map_block("peer IPs", &ips, "peers.txt")?;
             }
         }
         _ => bail!("unexpected response to peers query"),
@@ -575,6 +593,94 @@ async fn cmd_peers(port: u16) -> Result<()> {
 
 fn peer_ip(addr: &SocketAddr) -> String {
     addr.ip().to_string()
+}
+
+/// Pull a bare IP out of strings like `5.9.111.215:31337` or
+/// `peerId@5.9.111.215:31337` (as printed in Freenet's logs).
+fn addr_ip(s: &str) -> Option<String> {
+    let addr = s.rsplit('@').next()?.trim();
+    if let Ok(a) = addr.parse::<SocketAddr>() {
+        return Some(a.ip().to_string());
+    }
+    let host = addr.rsplit_once(':')?.0.trim_start_matches('[').trim_end_matches(']');
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        Some(host.to_string())
+    } else {
+        None
+    }
+}
+
+/// Write a sorted, de-duplicated IP list that the user can POST to ipinfo
+/// from their own IP (this machine may be rate-limited).
+fn write_ip_list(name: &str, ips: &[String]) -> Result<PathBuf> {
+    let dir = PathBuf::from(IP_LIST_DIR);
+    std::fs::create_dir_all(&dir)?;
+    let mut ips = ips.to_vec();
+    ips.sort();
+    ips.dedup();
+    let path = dir.join(name);
+    let mut body = String::new();
+    for ip in &ips {
+        body.push_str(ip);
+        body.push('\n');
+    }
+    std::fs::write(&path, body)?;
+    Ok(path)
+}
+
+/// Best-effort: find the gateway/first hop the managed reader used for the
+/// cold GET. The client API does not report the responder, but the node log
+/// records the first hop when the ring is empty.
+fn reader_first_hop_ips(dir: &str) -> Vec<String> {
+    let mut ips = Vec::new();
+    let logs = PathBuf::from(dir).join("logs");
+    let Ok(entries) = std::fs::read_dir(&logs) else {
+        return ips;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if !name.starts_with("freenet.") || !name.ends_with(".log") || name.contains(".error.") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        for line in text.lines() {
+            let is_get_hop = (line.contains("GET client:") || line.contains("GET relay advance:"))
+                && line.contains("gateway=");
+            if !is_get_hop {
+                continue;
+            }
+            if let Some(value) = line.split("gateway=").nth(1) {
+                let token = value.split_whitespace().next().unwrap_or("");
+                if let Some(ip) = addr_ip(token) {
+                    ips.push(ip);
+                }
+            }
+        }
+    }
+    ips.sort();
+    ips.dedup();
+    ips
+}
+
+fn print_map_block(label: &str, ips: &[String], file_name: &str) -> Result<()> {
+    let mut ips = ips.to_vec();
+    ips.sort();
+    ips.dedup();
+    let path = write_ip_list(file_name, &ips)?;
+    println!("{label} ({} unique): {}", ips.len(), ips.join(", "));
+    println!("  IP list: {}", path.display());
+    println!(
+        "  map command: curl -XPOST --data-binary @{} \"https://ipinfo.io/tools/map?cli=1\"",
+        path.display()
+    );
+    match ipinfo_map_link(&ips) {
+        Some(url) => println!("  map: {url}"),
+        None => println!("  map: (rate-limited here; run the command above from your own IP)"),
+    }
+    Ok(())
 }
 
 fn ipinfo_map_link(ips: &[String]) -> Option<String> {
@@ -672,6 +778,7 @@ async fn cmd_prove(writer_port: u16, reader_port: u16, ns: &str, keep_nodes: boo
         "  writer ring peers (publish/replication context):",
         &writer_peers,
     );
+    let subscriber_ids = contract_subscriber_ids(&mut w, key).await;
 
     println!();
     println!("╔══════════════════════════════════════════════════════════════╗");
@@ -702,21 +809,60 @@ async fn cmd_prove(writer_port: u16, reader_port: u16, ns: &str, keep_nodes: boo
         &reader_peers,
     );
 
-    // Best-effort ipinfo map of all peer IPs involved.
-    let mut ips: Vec<String> = writer_peers
+    // Map 1: every peer IP involved in publish/fetch.
+    let mut all_ips: Vec<String> = writer_peers
         .iter()
         .map(|(_, a)| peer_ip(a))
         .chain(reader_peers.iter().map(|(_, a)| peer_ip(a)))
         .collect();
-    ips.sort();
-    ips.dedup();
-    if !ips.is_empty() {
+    all_ips.sort();
+    all_ips.dedup();
+
+    // Map 2: best-effort data-path peers. Freenet's GET response does not name
+    // the responder, so use (a) the first hop/gateway recorded in the reader's
+    // log and (b) writer peers reported as subscribers to this contract.
+    let first_hop_ips = reader_first_hop_ips(READER_DIR);
+    let hosting_ips: Vec<String> = writer_peers
+        .iter()
+        .filter(|(id, _)| subscriber_ids.contains(id))
+        .map(|(_, a)| peer_ip(a))
+        .collect();
+    let mut data_ips = first_hop_ips.clone();
+    data_ips.extend(hosting_ips.iter().cloned());
+    data_ips.sort();
+    data_ips.dedup();
+
+    println!();
+    println!("  data-path peers (best-effort; the GET response does not name the responder):");
+    let first_hop_text = if first_hop_ips.is_empty() {
+        "(not recorded)".to_string()
+    } else {
+        first_hop_ips.join(", ")
+    };
+    let hosting_text = if hosting_ips.is_empty() {
+        "(none reported)".to_string()
+    } else {
+        hosting_ips.join(", ")
+    };
+    println!("    first hop from reader log: {first_hop_text}");
+    println!("    writer peers subscribing to contract: {hosting_text}");
+
+    if !all_ips.is_empty() {
         println!();
-        println!("  peer IPs ({} unique): {}", ips.len(), ips.join(", "));
-        match ipinfo_map_link(&ips) {
-            Some(url) => println!("  map: {url}"),
-            None => println!("  map: (could not generate ipinfo.io map link; curl/network unavailable or rate-limited)"),
-        }
+        print_map_block("  all peer IPs", &all_ips, "all.txt")?;
+    }
+    if !data_ips.is_empty() {
+        println!();
+        print_map_block("  data-path peer IPs", &data_ips, "data.txt")?;
+    } else {
+        println!();
+        println!("  data-path peer IPs: (no IPs available from logs or diagnostics)");
+        let path = write_ip_list("data.txt", &[])?;
+        println!("  IP list: {}", path.display());
+        println!(
+            "  map command: curl -XPOST --data-binary @{} \"https://ipinfo.io/tools/map?cli=1\"",
+            path.display()
+        );
     }
 
     println!();
@@ -735,8 +881,8 @@ async fn cmd_prove(writer_port: u16, reader_port: u16, ns: &str, keep_nodes: boo
     println!();
     println!("Verified: created + updated on the writer, then retrieved from the");
     println!("network by a peer that had no copy of it.  contract id: {id}");
-    println!("Note: the Freenet client API does not expose which single peer served a GET,");
-    println!("so the IPs shown are the writer/reader ring peers (publish + fetch context).");
+    println!("Note: Freenet does not report the exact peer that answered a GET. The data");
+    println!("map uses the reader's first hop plus any writer subscribers (best-effort).");
 
     if keep_nodes {
         eprintln!("keeping nodes running (--keep-nodes).");
