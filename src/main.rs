@@ -261,9 +261,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         received_ids.push(msg.packet_id);
         let terminal = handle_payload(&msg.payload, &mut streams);
-        if terminal {
-            got_terminal = true;
-        }
 
         // Ack anything we receive so the gateway doesn't retransmit forever.
         let ack = SymmetricMessage {
@@ -273,6 +270,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         let ack_bytes = bincode::serialize(&ack)?;
         let _ = send_symmetric(&sock, gateway, &outbound_key, &ack_bytes);
+
+        if terminal {
+            got_terminal = true;
+            break;
+        }
     }
 
     if !got_terminal {
