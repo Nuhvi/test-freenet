@@ -2,7 +2,7 @@ mod wire;
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes128Gcm, Nonce as AesNonce};
-use chacha20poly1305::{ChaCha20Poly1305, KeyInit as _, Nonce as ChaNonce};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce as ChaNonce};
 use std::net::UdpSocket;
 use std::time::Duration;
 use wire::{
@@ -11,6 +11,26 @@ use wire::{
     VisitedPeers,
 };
 use x25519_dalek::{PublicKey, StaticSecret};
+
+static VERBOSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static RAW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MAX_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1024);
+
+fn verbose() -> bool {
+    VERBOSE.load(std::sync::atomic::Ordering::Relaxed)
+}
+fn raw() -> bool {
+    RAW.load(std::sync::atomic::Ordering::Relaxed)
+}
+fn max_bytes() -> usize {
+    MAX_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+macro_rules! vlog {
+    ($($t:tt)*) => {
+        if crate::verbose() { eprintln!($($t)*); }
+    };
+}
 
 // Gateway: gw1.freenet.org
 const GATEWAY_ADDR: &str = "5.9.111.215:31337";
@@ -22,11 +42,51 @@ const PROTOC_VERSION: [u8; 8] = [0xFF, 0, 2, 0, 178, 0, 157, 1];
 const PACKET_TYPE_INTRO: u8 = 0x01;
 const PACKET_TYPE_SYMMETRIC: u8 = 0x02;
 const NONCE_SIZE: usize = 12;
-const TAG_SIZE: usize = 16;
 const MAX_PACKET: usize = 1200;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let arg = std::env::args().nth(1);
+    let mut verbose = false;
+    let mut raw = false;
+    let mut max_bytes: usize = 1024;
+    let mut contract: Option<String> = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-v" | "--verbose" => verbose = true,
+            "--raw" => raw = true,
+            "--max-bytes" => {
+                let v = args.next().ok_or("--max-bytes requires a value")?;
+                max_bytes = v.parse().map_err(|_| format!("invalid --max-bytes: {v}"))?;
+            }
+            "-h" | "--help" => {
+                println!(
+                    "Usage: test-freenet [--verbose] [--raw] [--max-bytes N] [<contract-id-base58>]"
+                );
+                println!();
+                println!(
+                    "Fetches a contract's state from a Freenet gateway over UDP (no websocket)."
+                );
+                println!();
+                println!("Options:");
+                println!("  -v, --verbose      Show handshake/request/response details on stderr");
+                println!("      --raw          Write full raw state bytes to stdout");
+                println!(
+                    "      --max-bytes N  Max bytes to output (default: 1024, ignored with --raw)"
+                );
+                return Ok(());
+            }
+            s if s.starts_with('-') => return Err(format!("unknown option: {s}").into()),
+            s => {
+                if contract.is_some() {
+                    return Err("only one contract id argument expected".into());
+                }
+                contract = Some(s.to_string());
+            }
+        }
+    }
+    VERBOSE.store(verbose, std::sync::atomic::Ordering::Relaxed);
+    RAW.store(raw, std::sync::atomic::Ordering::Relaxed);
+    MAX_BYTES.store(max_bytes, std::sync::atomic::Ordering::Relaxed);
     let gateway: std::net::SocketAddr = GATEWAY_ADDR.parse()?;
     let gateway_pub_bytes = hex::decode(GATEWAY_PUBKEY_HEX)?;
     let gateway_pub = PublicKey::from(<[u8; 32]>::try_from(gateway_pub_bytes.as_slice())?);
@@ -58,26 +118,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     intro_packet.extend_from_slice(ephemeral_public.as_bytes());
     intro_packet.extend_from_slice(&ct);
 
-    println!("gateway: {gateway}");
-    println!("local inbound key: {}", hex::encode(inbound_sym_key_bytes));
+    vlog!("* connect gateway={gateway}");
+    vlog!("* gateway_pubkey={GATEWAY_PUBKEY_HEX}");
+    vlog!("* local_inbound_key={}", hex::encode(inbound_sym_key_bytes));
 
     let sock = UdpSocket::bind("0.0.0.0:0")?;
     sock.set_read_timeout(Some(Duration::from_secs(5)))?;
     let local = sock.local_addr()?;
-    println!("local: {local}");
+    vlog!("* local_udp={local}");
 
     for i in 0..3 {
         let n = sock.send_to(&intro_packet, gateway)?;
-        println!("sent intro attempt {i}: {n} bytes");
+        vlog!("> intro attempt={i} bytes={n}");
         std::thread::sleep(Duration::from_millis(150));
     }
 
     // --- receive ack ---
     let (ack_plain, from) = recv_decrypted(&sock, &inbound_sym_key_bytes)?;
-    println!("\nreceived ack from {from} ({} bytes plaintext)", ack_plain.len());
+    vlog!("< handshake_ack from={from} bytes={}", ack_plain.len());
     let ack_msg: SymmetricMessage = bincode::deserialize(&ack_plain)?;
-    println!("  packet_id: {}", ack_msg.packet_id);
-    println!("  confirm_receipt: {:?}", ack_msg.confirm_receipt);
 
     let (outbound_key_bytes, remote_addr, remote_version) = match ack_msg.payload {
         SymmetricMessagePayload::AckConnectionV2 {
@@ -97,10 +156,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         other => return Err(format!("unexpected ack payload: {other:?}").into()),
     };
 
-    println!("  gateway outbound key: {}", hex::encode(outbound_key_bytes));
-    println!("  our observed addr: {remote_addr}");
+    vlog!("<   packet_id={}", ack_msg.packet_id);
+    vlog!(
+        "<   gateway_outbound_key={}",
+        hex::encode(outbound_key_bytes)
+    );
+    vlog!("<   observed_external_addr={remote_addr}");
     if let Some(v) = remote_version {
-        println!("  gateway protoc version: {}", hex::encode(v));
+        vlog!("<   gateway_protoc_version={}", hex::encode(v));
     }
 
     let outbound_key = Aes128Gcm::new_from_slice(&outbound_key_bytes)
@@ -121,20 +184,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let ack_bytes = bincode::serialize(&our_ack)?;
     send_symmetric(&sock, gateway, &outbound_key, &ack_bytes)?;
-    println!("\nsent handshake ack back ({} bytes payload)", ack_bytes.len());
+    vlog!("> handshake_ack sent bytes={}", ack_bytes.len());
 
     // --- send a GET request ---
     let tx = Transaction::new_random(TransactionType::Get);
-    let instance_id: [u8; 32] = if let Some(ref s) = arg {
+    let instance_id: [u8; 32] = if let Some(ref s) = contract {
         let bytes = bs58_decode(s)?;
-        let arr: [u8; 32] = bytes.as_slice().try_into()
+        let arr: [u8; 32] = bytes
+            .as_slice()
+            .try_into()
             .map_err(|_| format!("contract id must decode to 32 bytes, got {}", bytes.len()))?;
-        println!("querying contract: {s}");
+        vlog!("* querying contract: {s}");
         arr
     } else {
         let mut b = [0u8; 32];
         getrandom(&mut b);
-        println!("querying random contract (pass a base58 contract id arg to query a real one)");
+        vlog!("* querying random contract (pass a base58 contract id arg to query a real one)");
         b
     };
     let get_req = NetMessage::V1(NetMessageV1::Get(GetMsg::Request {
@@ -153,47 +218,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let get_packet = bincode::serialize(&get_msg)?;
     send_symmetric(&sock, gateway, &outbound_key, &get_packet)?;
-    println!(
-        "sent GET request tx={} instance={} ({} bytes payload)",
-        tx.id,
-        hex::encode(instance_id),
+    vlog!("> GET tx={}", tx.id);
+    vlog!(">   instance={}", hex::encode(instance_id));
+    vlog!(
+        ">   fetch_contract=false htl=10 subscribe=false packet_bytes={}",
         get_packet.len()
     );
 
     // --- listen for responses ---
-    println!("\nwaiting for responses (15s)...");
+    vlog!("* waiting for response (15s)");
     sock.set_read_timeout(Some(Duration::from_secs(5)))?;
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     let mut received_ids: Vec<u32> = Vec::new();
-    let mut streams: std::collections::BTreeMap<u32, StreamState> = std::collections::BTreeMap::new();
+    let mut streams: std::collections::BTreeMap<u32, StreamState> =
+        std::collections::BTreeMap::new();
     let mut got_terminal = false;
     while std::time::Instant::now() < deadline {
-        let (plain, from_addr) = match recv_decrypted(&sock, &inbound_sym_key_bytes) {
+        let (plain, _from_addr) = match recv_decrypted(&sock, &inbound_sym_key_bytes) {
             Ok(v) => v,
             Err(e) => {
                 let msg = e.to_string();
-                if msg.contains("timed out") || msg.contains("WouldBlock") || msg.contains("os error 35") || msg.contains("10060") {
-                    if got_terminal { break; }
+                if msg.contains("timed out")
+                    || msg.contains("WouldBlock")
+                    || msg.contains("os error 35")
+                    || msg.contains("10060")
+                {
+                    if got_terminal {
+                        break;
+                    }
                     continue;
                 }
-                println!("  recv error: {e}");
+                vlog!("* recv error: {e}");
                 continue;
             }
         };
         let msg: SymmetricMessage = match bincode::deserialize(&plain) {
             Ok(m) => m,
             Err(e) => {
-                println!("  from {from_addr}: failed to decode SymmetricMessage: {e}");
+                vlog!("* recv decode error: {e}");
                 continue;
             }
         };
         received_ids.push(msg.packet_id);
-        println!(
-            "  <- from {from_addr} packet_id={} confirms={:?}",
-            msg.packet_id, msg.confirm_receipt
-        );
         let terminal = handle_payload(&msg.payload, &mut streams);
-        if terminal { got_terminal = true; }
+        if terminal {
+            got_terminal = true;
+        }
 
         // Ack anything we receive so the gateway doesn't retransmit forever.
         let ack = SymmetricMessage {
@@ -205,7 +275,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = send_symmetric(&sock, gateway, &outbound_key, &ack_bytes);
     }
 
-    println!("\ndone.");
+    if !got_terminal {
+        eprintln!("error: timed out waiting for response");
+        std::process::exit(2);
+    }
     Ok(())
 }
 
@@ -214,9 +287,13 @@ struct StreamState {
     total: u64,
     frags: std::collections::BTreeMap<u32, Vec<u8>>,
     assembled: bool,
+    last_reported: u64,
 }
 
-fn handle_payload(payload: &SymmetricMessagePayload, streams: &mut std::collections::BTreeMap<u32, StreamState>) -> bool {
+fn handle_payload(
+    payload: &SymmetricMessagePayload,
+    streams: &mut std::collections::BTreeMap<u32, StreamState>,
+) -> bool {
     match payload {
         SymmetricMessagePayload::ShortMessage { payload } => {
             if payload.len() >= 8 {
@@ -227,8 +304,7 @@ fn handle_payload(payload: &SymmetricMessagePayload, streams: &mut std::collecti
                         Ok(NetMessage::V1(NetMessageV1::Get(get))) => return handle_get(get),
                         Ok(_) => {}
                         Err(e) => {
-                            println!("     get message decode error: {e}");
-                            println!("     hex: {}", hex::encode(&payload[..payload.len().min(200)]));
+                            eprintln!("error: failed to decode Get response: {e}");
                             return false;
                         }
                     }
@@ -244,19 +320,20 @@ fn handle_payload(payload: &SymmetricMessagePayload, streams: &mut std::collecti
                     (0, 7) => "InterestSync",
                     (0, 8) => "ReadyState",
                     (0, 9) => "SubscribeHint",
-                    _ => "unknown",
+                    _ => "Unknown",
                 };
-                println!("     net message: {name} (outer={outer} inner={inner}, {} bytes)", payload.len());
+                vlog!("< message {name} ({} bytes)", payload.len());
                 return false;
             }
-            println!("     short message ({} bytes)", payload.len());
+            vlog!("< message short ({} bytes)", payload.len());
             false
         }
-        SymmetricMessagePayload::Ping { sequence } => { println!("     ping seq={sequence}"); false }
-        SymmetricMessagePayload::Pong { sequence } => { println!("     pong seq={sequence}"); false }
-        SymmetricMessagePayload::NoOp => { println!("     noop"); false }
-        SymmetricMessagePayload::AckConnection { .. } => { println!("     ack-connection"); false }
-        SymmetricMessagePayload::AckConnectionV2 { .. } => { println!("     ack-connection-v2"); false }
+        SymmetricMessagePayload::Ping { .. }
+        | SymmetricMessagePayload::Pong { .. }
+        | SymmetricMessagePayload::NoOp
+        | SymmetricMessagePayload::AckConnection { .. }
+        | SymmetricMessagePayload::AckConnectionV2 { .. }
+        | SymmetricMessagePayload::Upgrade(_) => false, // noise for this probe
         SymmetricMessagePayload::StreamFragment {
             stream_id,
             total_length_bytes,
@@ -268,97 +345,172 @@ fn handle_payload(payload: &SymmetricMessagePayload, streams: &mut std::collecti
             st.total = *total_length_bytes;
             st.frags.insert(*fragment_number, payload.clone());
             let have: u64 = st.frags.values().map(|v| v.len() as u64).sum();
-            println!(
-                "     stream fragment stream={} frag={} bytes={} (have {}/{})",
-                stream_id.0, fragment_number, payload.len(), have, total_length_bytes
-            );
-            if !st.assembled && have >= *total_length_bytes {
+            let total = *total_length_bytes;
+            if st.last_reported == 0 {
+                vlog!("< streaming stream={} total_bytes={total}", stream_id.0);
+            }
+            // report progress occasionally
+            if have == total
+                || have.saturating_sub(st.last_reported) >= 128 * 1024
+                || st.last_reported == 0
+            {
+                let pct = (have as f64 / total.max(1) as f64) * 100.0;
+                vlog!("<   stream {have}/{total} ({pct:.0}%)");
+                st.last_reported = have;
+            }
+            if !st.assembled && have >= total {
                 st.assembled = true;
-                // Reassemble in fragment order (1-based).
-                let mut buf = Vec::with_capacity(*total_length_bytes as usize);
-                for (n, frag) in &st.frags {
-                    let _ = n;
+                let mut buf = Vec::with_capacity(total as usize);
+                for frag in st.frags.values() {
                     buf.extend_from_slice(frag);
                 }
-                buf.truncate(*total_length_bytes as usize);
-                println!("     STREAM COMPLETE: {} bytes", buf.len());
+                buf.truncate(total as usize);
                 match bincode::deserialize::<GetStreamingPayload>(&buf) {
                     Ok(p) => {
                         let state_len = p.value.state.as_ref().map(|s| s.size()).unwrap_or(0);
                         let has_contract = p.value.contract.is_some();
-                        println!("       FOUND (streamed) key={}", p.key);
-                        println!("       state_bytes={state_len} has_contract={has_contract}");
+                        vlog!("< response Get Found (streamed) key={}", p.key);
+                        vlog!("< state_bytes={state_len} has_contract={has_contract}");
                         if let Some(state) = &p.value.state {
-                            let bytes = state.as_ref();
-                            let preview: String = bytes.iter().take(120).map(|b| format!("{b:02x}")).collect();
-                            println!("       state_preview: {preview}{}", if bytes.len() > 120 { "..." } else { "" });
-                            if let Ok(text) = std::str::from_utf8(bytes) {
-                                let t = text.chars().take(200).collect::<String>();
-                                println!("       state_utf8: {t:?}");
-                            }
+                            emit_state(state.as_ref());
                         }
                         return true;
                     }
                     Err(e) => {
-                        println!("       (could not decode as GetStreamingPayload: {e})");
-                        println!("       raw preview: {}", hex::encode(&buf[..buf.len().min(120)]));
+                        eprintln!("error: failed to decode streamed response: {e}");
                     }
                 }
             }
             false
         }
-        SymmetricMessagePayload::Upgrade(u) => { println!("     upgrade: {u:?}"); false }
     }
 }
 
 fn handle_get(get: GetMsg) -> bool {
     match get {
-        GetMsg::Response { id, instance_id, result, hop_count } => {
-            println!("     GET RESPONSE tx={:?} instance={} hops={hop_count}", id, instance_id);
-            match result {
-                GetMsgResult::Found { key, value } => {
-                    let state_len = value.state.as_ref().map(|s| s.size()).unwrap_or(0);
-                    let has_contract = value.contract.is_some();
-                    println!("       FOUND key={key}");
-                    println!("       state_bytes={state_len} has_contract={has_contract}");
-                    if let Some(state) = &value.state {
-                        let bytes = state.as_ref();
-                        let preview: String = bytes.iter().take(120).map(|b| format!("{b:02x}")).collect();
-                        println!("       state_preview: {preview}{}", if bytes.len() > 120 { "..." } else { "" });
-                        if let Ok(text) = std::str::from_utf8(bytes) {
-                            let t = text.chars().take(200).collect::<String>();
-                            println!("       state_utf8: {t:?}");
-                        }
-                    }
-                    true
+        GetMsg::Response {
+            id,
+            instance_id,
+            result,
+            hop_count,
+        } => match result {
+            GetMsgResult::Found { key, value } => {
+                let state_len = value.state.as_ref().map(|s| s.size()).unwrap_or(0);
+                let has_contract = value.contract.is_some();
+                vlog!(
+                    "< response Get Found tx={} hops={hop_count} key={key}",
+                    id.id
+                );
+                vlog!("< state_bytes={state_len} has_contract={has_contract}");
+                if let Some(state) = &value.state {
+                    emit_state(state.as_ref());
                 }
-                GetMsgResult::NotFound => { println!("       NOT FOUND"); true }
+                true
             }
-        }
+            GetMsgResult::NotFound => {
+                vlog!("< response Get NotFound tx={} hops={hop_count}", id.id);
+                eprintln!("not found: {instance_id}");
+                std::process::exit(1);
+            }
+        },
         GetMsg::ForwardingAck { id, instance_id } => {
-            println!("     forwarding ack tx={:?} instance={}", id, instance_id);
+            vlog!("< forwarding_ack tx={} instance={instance_id}", id.id);
             false
         }
-        GetMsg::ResponseStreaming { id, instance_id, stream_id, key, total_size, includes_contract } => {
-            println!("     GET RESPONSE STREAMING tx={:?} instance={} stream={:?} key={key} total={total_size} includes_contract={includes_contract}", id, instance_id, stream_id);
+        GetMsg::ResponseStreaming {
+            id,
+            instance_id,
+            stream_id,
+            key,
+            total_size,
+            includes_contract,
+        } => {
+            vlog!("< response Get ResponseStreaming tx={}", id.id);
+            vlog!("<   instance={instance_id}");
+            vlog!("<   key={key}");
+            vlog!(
+                "<   stream_id={} total_bytes={total_size} includes_contract={includes_contract}",
+                stream_id.0
+            );
             false
         }
-        other => { println!("     get msg: {other:?}"); false }
+        other => {
+            vlog!("< response Get (other): {other:?}");
+            false
+        }
     }
 }
 
-fn summarize_net(msg: &NetMessage) -> &'static str {
-    match msg {
-        NetMessage::V1(NetMessageV1::Connect(_)) => "Connect",
-        NetMessage::V1(NetMessageV1::Put(_)) => "Put",
-        NetMessage::V1(NetMessageV1::Get(_)) => "Get",
-        NetMessage::V1(NetMessageV1::Subscribe(_)) => "Subscribe",
-        NetMessage::V1(NetMessageV1::Update(_)) => "Update",
-        NetMessage::V1(NetMessageV1::Aborted(_)) => "Aborted",
-        NetMessage::V1(NetMessageV1::NeighborHosting(_)) => "NeighborHosting",
-        NetMessage::V1(NetMessageV1::InterestSync(_)) => "InterestSync",
-        NetMessage::V1(NetMessageV1::ReadyState { .. }) => "ReadyState",
-        NetMessage::V1(NetMessageV1::SubscribeHint(_)) => "SubscribeHint",
+fn emit_state(bytes: &[u8]) {
+    if verbose() {
+        let preview: String = bytes.iter().take(120).map(|b| format!("{b:02x}")).collect();
+        eprintln!(
+            "< state_preview: {preview}{}",
+            if bytes.len() > 120 { "..." } else { "" }
+        );
+    }
+
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+
+    if raw() {
+        let _ = out.write_all(bytes);
+        return;
+    }
+
+    let max = max_bytes();
+    let truncated = bytes.len() > max;
+    let slice = if truncated { &bytes[..max] } else { bytes };
+
+    if std::str::from_utf8(bytes).is_ok() {
+        // Text: print as-is (up to limit).
+        let _ = out.write_all(slice);
+        if truncated || !slice.ends_with(b"\n") {
+            let _ = out.write_all(b"\n");
+        }
+        drop(out);
+        if truncated {
+            eprintln!(
+                "... ({} bytes total, truncated to {max}; use --raw or --max-bytes N)",
+                bytes.len()
+            );
+        }
+    } else {
+        // Binary: don't dump raw bytes to terminal by default; show a safe hexdump preview.
+        let _ = writeln!(out, "[binary state: {} bytes]", bytes.len());
+        let show = slice.len().min(256);
+        for (i, chunk) in bytes[..show].chunks(16).enumerate() {
+            let _ = write!(out, "{:08x}  ", i * 16);
+            for (j, b) in chunk.iter().enumerate() {
+                let _ = write!(out, "{b:02x} ");
+                if j == 7 {
+                    let _ = write!(out, " ");
+                }
+            }
+            for j in chunk.len()..16 {
+                let _ = write!(out, "   ");
+                if j == 7 {
+                    let _ = write!(out, " ");
+                }
+            }
+            let _ = write!(out, " |");
+            for b in chunk {
+                let c = if *b >= 0x20 && *b <= 0x7e {
+                    *b as char
+                } else {
+                    '.'
+                };
+                let _ = write!(out, "{c}");
+            }
+            let _ = writeln!(out, "|");
+        }
+        drop(out);
+        if bytes.len() > show {
+            eprintln!(
+                "... ({} bytes total; use --raw to dump full bytes, or --max-bytes N for a larger preview)",
+                bytes.len()
+            );
+        }
     }
 }
 
@@ -411,8 +563,11 @@ fn bs58_decode(s: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     const ALPHABET: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
     let mut result: Vec<u8> = vec![0];
     for c in s.bytes() {
-        let mut val = ALPHABET.iter().position(|&x| x == c)
-            .ok_or_else(|| format!("invalid base58 char: {}", c as char))? as u32;
+        let mut val = ALPHABET
+            .iter()
+            .position(|&x| x == c)
+            .ok_or_else(|| format!("invalid base58 char: {}", c as char))?
+            as u32;
         for byte in result.iter_mut() {
             val += (*byte as u32) * 58;
             *byte = (val & 0xff) as u8;
@@ -424,7 +579,11 @@ fn bs58_decode(s: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         }
     }
     for c in s.bytes() {
-        if c == b'1' { result.push(0); } else { break; }
+        if c == b'1' {
+            result.push(0);
+        } else {
+            break;
+        }
     }
     result.reverse();
     Ok(result)

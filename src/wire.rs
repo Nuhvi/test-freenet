@@ -78,7 +78,7 @@ pub enum SymmetricMessagePayload {
 }
 
 mod serde_bytes_option {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde::{Deserialize, Deserializer, Serializer};
 
     pub fn serialize<S>(v: &Option<Vec<u8>>, s: S) -> Result<S::Ok, S::Error>
     where
@@ -118,27 +118,39 @@ impl std::fmt::Display for Transaction {
 mod ulid_serde {
     use serde::{Deserialize, Deserializer, Serializer};
     pub fn serialize<S>(v: &ulid::Ulid, s: S) -> Result<S::Ok, S::Error>
-    where S: Serializer { s.serialize_str(&v.to_string()) }
+    where
+        S: Serializer,
+    {
+        s.serialize_str(&v.to_string())
+    }
     pub fn deserialize<'de, D>(d: D) -> Result<ulid::Ulid, D::Error>
-    where D: Deserializer<'de> {
+    where
+        D: Deserializer<'de>,
+    {
         let s = String::deserialize(d)?;
         ulid::Ulid::from_string(&s).map_err(serde::de::Error::custom)
     }
 }
 mod option_ulid_serde {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde::{Deserialize, Deserializer, Serializer};
     pub fn serialize<S>(v: &Option<ulid::Ulid>, s: S) -> Result<S::Ok, S::Error>
-    where S: Serializer {
+    where
+        S: Serializer,
+    {
         match v {
             Some(u) => s.serialize_some(&u.to_string()),
             None => s.serialize_none(),
         }
     }
     pub fn deserialize<'de, D>(d: D) -> Result<Option<ulid::Ulid>, D::Error>
-    where D: Deserializer<'de> {
+    where
+        D: Deserializer<'de>,
+    {
         let opt: Option<String> = Option::deserialize(d)?;
         match opt {
-            Some(s) => ulid::Ulid::from_string(&s).map(Some).map_err(serde::de::Error::custom),
+            Some(s) => ulid::Ulid::from_string(&s)
+                .map(Some)
+                .map_err(serde::de::Error::custom),
             None => Ok(None),
         }
     }
@@ -337,14 +349,14 @@ pub enum NetMessage {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum NetMessageV1 {
-    Connect(OpaqueMessage),      // 0
-    Put(OpaqueMessage),          // 1
-    Get(GetMsg),                 // 2
-    Subscribe(OpaqueMessage),    // 3
-    Update(OpaqueMessage),       // 4
-    Aborted(Transaction),        // 5
+    Connect(OpaqueMessage),         // 0
+    Put(OpaqueMessage),             // 1
+    Get(GetMsg),                    // 2
+    Subscribe(OpaqueMessage),       // 3
+    Update(OpaqueMessage),          // 4
+    Aborted(Transaction),           // 5
     NeighborHosting(OpaqueMessage), // 6
-    InterestSync(OpaqueMessage), // 7
-    ReadyState { ready: bool },  // 8
-    SubscribeHint(OpaqueMessage), // 9
+    InterestSync(OpaqueMessage),    // 7
+    ReadyState { ready: bool },     // 8
+    SubscribeHint(OpaqueMessage),   // 9
 }
