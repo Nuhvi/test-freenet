@@ -270,6 +270,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &mut outgoing_acks,
             &tx,
         );
+
         for (id, stream_id) in outgoing_acks.drain(..) {
             let ack_msg = NetMessage::V1(NetMessageV1::Get(GetMsg::ResponseStreamingAck {
                 id,
@@ -364,8 +365,8 @@ fn handle_payload(
             let decompressed = match maybe_decompress(payload) {
                 Ok(v) => v,
                 Err(e) => {
-                    eprintln!("error: failed to decompress short message: {e}");
-                    vlog!("< raw short bytes: {}", hex_preview(payload, 24));
+                    vlog!("< unknown compressed short message: {e} ({} bytes)", payload.len());
+                    vlog!("<   payload prefix: {}", hex_preview(payload, 32));
                     return false;
                 }
             };
@@ -376,12 +377,12 @@ fn handle_payload(
                 if outer == 0 && inner == 2 {
                     match bincode::deserialize::<NetMessage>(payload) {
                         Ok(NetMessage::V1(NetMessageV1::Get(get))) => {
-                            return handle_get(get, streams, stream_txs, outgoing_acks)
+                            return handle_get(get, stream_txs, outgoing_acks)
                         }
                         Ok(_) => {}
                         Err(e) => {
-                            eprintln!("error: failed to decode Get response: {e}");
-                            vlog!("< payload prefix: {}", hex_preview(payload, 32));
+                            vlog!("< unrecognized Get response: {e} ({} bytes)", payload.len());
+                            vlog!("<   payload prefix: {}", hex_preview(payload, 32));
                             return false;
                         }
                     }
@@ -457,34 +458,34 @@ fn handle_payload(
                     buf.extend_from_slice(frag);
                 }
                 buf.truncate(total as usize);
-                // Try both streamed payload shapes: plain Get and code-hash-first.
+                if let Some(sid) = stream_txs.get(&stream_id.0) {
+                    outgoing_acks.push((*sid, *stream_id));
+                }
+                // Best-effort decode of known streamed response shapes; anything
+                // unfamiliar is emitted as raw bytes (UTF-8 text or hexdump).
                 if let Ok(p) = bincode::deserialize::<GetStreamingPayload>(&buf) {
                     let state_len = p.value.state.as_ref().map(|s| s.size()).unwrap_or(0);
                     let has_contract = p.value.contract.is_some();
                     vlog!("< response Get Found (streamed) key={}", p.key);
                     vlog!("< state_bytes={state_len} has_contract={has_contract}");
-                    if let Some(sid) = stream_txs.get(&stream_id.0) {
-                        outgoing_acks.push((*sid, *stream_id));
-                    }
                     if let Some(state) = &p.value.state {
                         emit_state(state.as_ref());
                     }
                     return true;
                 }
-                match bincode::deserialize::<wire::GetCodeHashStreamingPayload>(&buf) {
-                    Ok(p) => {
-                        vlog!("< response Get CodeHash (streamed) key={}", p.key);
-                        vlog!("< state_bytes={}", p.state.size());
-                        if let Some(sid) = stream_txs.get(&stream_id.0) {
-                            outgoing_acks.push((*sid, *stream_id));
-                        }
-                        emit_state(p.state.as_ref());
-                        return true;
-                    }
-                    Err(e) => {
-                        eprintln!("error: failed to decode streamed response: {e}");
-                    }
+                if let Ok(p) = bincode::deserialize::<wire::GetCodeHashStreamingPayload>(&buf) {
+                    vlog!("< response Get CodeHash (streamed) key={}", p.key);
+                    vlog!("< state_bytes={}", p.state.size());
+                    emit_state(p.state.as_ref());
+                    return true;
                 }
+                vlog!(
+                    "< streamed response (unknown shape, {} bytes) key_prefix={}",
+                    buf.len(),
+                    hex_preview(&buf, 16)
+                );
+                emit_state(&buf);
+                return true;
             }
             false
         }
@@ -493,7 +494,6 @@ fn handle_payload(
 
 fn handle_get(
     get: GetMsg,
-    _streams: &mut std::collections::BTreeMap<u32, StreamState>,
     stream_txs: &mut std::collections::BTreeMap<u32, Transaction>,
     _outgoing_acks: &mut Vec<(Transaction, wire::StreamId)>,
 ) -> bool {
@@ -577,41 +577,8 @@ fn handle_get(
             stream_txs.insert(stream_id.0, id);
             false
         }
-        GetMsg::ResponseStreamingAck { id, stream_id } => {
-            vlog!("< response Get ResponseStreamingAck tx={} stream={}", id.id, stream_id.0);
-            false
-        }
         GetMsg::ForwardingAck { id, instance_id } => {
             vlog!("< forwarding_ack tx={} instance={instance_id}", id.id);
-            false
-        }
-        GetMsg::FetchCode { id, code_hash } => {
-            vlog!("< response Get FetchCode tx={} code_hash={code_hash}", id.id);
-            false
-        }
-        GetMsg::CodeResponse {
-            id,
-            code_hash,
-            code,
-        } => {
-            vlog!(
-                "< response Get CodeResponse tx={} code_hash={code_hash} bytes={}",
-                id.id,
-                code.as_ref().map(|c| c.len()).unwrap_or(0)
-            );
-            false
-        }
-        GetMsg::CodeResponseStreaming {
-            id,
-            code_hash,
-            stream_id,
-            total_size,
-        } => {
-            vlog!(
-                "< response Get CodeResponseStreaming tx={} code_hash={code_hash} stream={} total_bytes={total_size}",
-                id.id,
-                stream_id.0
-            );
             false
         }
         other => {
