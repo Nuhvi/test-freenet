@@ -6,8 +6,9 @@ use chacha20poly1305::{ChaCha20Poly1305, Nonce as ChaNonce};
 use std::net::UdpSocket;
 use std::time::Duration;
 use wire::{
-    GetMsg, GetMsgResult, GetStreamingPayload, NetMessage, NetMessageV1, OutboundConnection,
-    OutboundConnectionV2, SymmetricMessage, SymmetricMessagePayload, Transaction, TransactionType,
+    ConnectMsg, ConnectRequest, GetMsg, GetMsgResult, GetStreamingPayload, Location, NetMessage,
+    NetMessageV1, OutboundConnection, OutboundConnectionV2, PeerAddr, PeerKeyLocation,
+    SymmetricMessage, SymmetricMessagePayload, Transaction, TransactionType, TransportPublicKey,
     VisitedPeers,
 };
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -43,6 +44,17 @@ macro_rules! vlog {
             }
         }
     };
+}
+
+macro_rules! clog {
+    ($($t:tt)*) => {{
+        let label = crate::GATEWAY_LABEL.lock().unwrap();
+        if label.is_empty() {
+            eprintln!($($t)*);
+        } else {
+            eprintln!("[{}] {}", *label, format_args!($($t)*));
+        }
+    }};
 }
 
 // Protocol version 0.2.178, min compatible 0.2.157, format 1
@@ -118,11 +130,24 @@ struct QueryResult {
     hops: Option<usize>,
     key: Option<String>,
     endpoint: Option<String>,
+    connect_status: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Command {
+    Get,
+    Connect,
+}
+
+enum RequestMode {
+    Get { instance_id: [u8; 32] },
+    Connect { desired_location: f64 },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut verbose = false;
     let mut raw = false;
+    let mut command: Option<Command> = None;
     let mut max_bytes: usize = 1024;
     let mut contract: Option<String> = None;
     let mut gateways: Vec<Gateway> = Vec::new();
@@ -155,13 +180,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             "-h" | "--help" => {
+                println!("Usage:");
                 println!(
-                    "Usage: test-freenet [--verbose] [--raw] [--max-bytes N] [--gateway HOST:PORT,PUBKEY]... [--htl N] [--timeout SECS] [<contract-id-base58>]"
+                    "  test-freenet [options] [<contract-id-base58>]                     # default: GET"
+                );
+                println!(
+                    "  test-freenet get [options] [<contract-id-base58>]                 # GET contract state"
+                );
+                println!(
+                    "  test-freenet connect [options] [<contract-id-base58|location>]    # CONNECT probe"
                 );
                 println!();
                 println!(
-                    "Fetches a contract's state from Freenet gateways over UDP (no websocket).\n\
-                     By default queries all known public gateways and compares the state."
+                    "Fetches a contract's state from Freenet gateways over UDP (no websocket),\n\
+                     or sends a CONNECT join request and prints the returned messages.\n\
+                     By default queries all known public gateways and compares GET state."
                 );
                 println!();
                 println!("Options:");
@@ -173,16 +206,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!(
                     "      --gateway H:P,K  Query this gateway (HOST:PORT,PUBKEYHEX); repeatable"
                 );
-                println!("      --htl N        Hops-to-live for GET requests (default: 10)");
+                println!("      --htl N        Hops-to-live (default: 10; TTL for connect)");
                 println!("      --timeout SECS Per-gateway wait deadline (default: 15)");
+                println!();
+                println!(
+                    "For connect, the positional argument can be a contract id (location derived\n\
+                     from it), an explicit location in [0, 1], or omitted for a random location."
+                );
                 return Ok(());
             }
             s if s.starts_with('-') => return Err(format!("unknown option: {s}").into()),
             s => {
-                if contract.is_some() {
-                    return Err("only one contract id argument expected".into());
+                if command.is_none() && contract.is_none() && (s == "get" || s == "connect") {
+                    command = Some(if s == "get" {
+                        Command::Get
+                    } else {
+                        Command::Connect
+                    });
+                } else if contract.is_some() {
+                    return Err("only one contract id / location argument expected".into());
+                } else {
+                    contract = Some(s.to_string());
                 }
-                contract = Some(s.to_string());
             }
         }
     }
@@ -194,29 +239,107 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         gateways = default_gateways();
     }
 
-    let instance_id: [u8; 32] = if let Some(ref s) = contract {
-        let bytes = bs58_decode(s)?;
-        bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| format!("contract id must decode to 32 bytes, got {}", bytes.len()))?
+    let connect_mode = matches!(command.unwrap_or(Command::Get), Command::Connect);
+    let mode = if connect_mode {
+        let desired_location = match &contract {
+            Some(s) => match bs58_decode(s) {
+                Ok(bytes) if bytes.len() == 32 => location_from_bytes(&bytes),
+                _ => match s.parse::<f64>() {
+                    Ok(v) if v.is_finite() && (0.0..=1.0).contains(&v) => {
+                        if v == 0.0 { 0.0 } else { v }
+                    }
+                    _ => {
+                        return Err(format!(
+                            "connect expects a 32-byte base58 contract id or a location in [0, 1], got {s:?}"
+                        )
+                        .into())
+                    }
+                },
+            },
+            None => {
+                let mut b = [0u8; 32];
+                getrandom(&mut b);
+                location_from_bytes(&b)
+            }
+        };
+        RequestMode::Connect { desired_location }
     } else {
-        let mut b = [0u8; 32];
-        getrandom(&mut b);
-        b
+        let instance_id: [u8; 32] = if let Some(ref s) = contract {
+            let bytes = bs58_decode(s)?;
+            bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| format!("contract id must decode to 32 bytes, got {}", bytes.len()))?
+        } else {
+            let mut b = [0u8; 32];
+            getrandom(&mut b);
+            b
+        };
+        RequestMode::Get { instance_id }
     };
 
     let multi = gateways.len() > 1;
     let mut outcomes: Vec<(Gateway, Result<QueryResult, String>)> = Vec::new();
     for gw in &gateways {
         set_gateway_label(&gw.label);
-        if let Some(ref s) = contract {
+        if connect_mode {
+            if let RequestMode::Connect { desired_location } = &mode {
+                vlog!("* CONNECT desired_location={desired_location}");
+            }
+            if let Some(ref s) = contract {
+                vlog!("* target argument: {s}");
+            } else {
+                vlog!("* CONNECT with random target location");
+            }
+        } else if let Some(ref s) = contract {
             vlog!("* querying contract: {s}");
         } else {
             vlog!("* querying random contract (pass a base58 contract id arg to query a real one)");
         }
-        let res = query_gateway(gw, instance_id, htl, timeout_secs).map_err(|e| e.to_string());
+        let res = query_gateway(gw, &mode, htl, timeout_secs).map_err(|e| e.to_string());
         outcomes.push((gw.clone(), res));
+    }
+
+    if connect_mode {
+        if !multi {
+            set_gateway_label(&gateways[0].label);
+            return match &outcomes[0].1 {
+                Ok(r) => {
+                    if r.connect_status.is_none() {
+                        eprintln!("error: no CONNECT response");
+                        std::process::exit(1);
+                    }
+                    Ok(())
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    if e.contains("timed out") {
+                        std::process::exit(2);
+                    }
+                    std::process::exit(1);
+                }
+            };
+        }
+        set_gateway_label("");
+        for (gw, res) in &outcomes {
+            match res {
+                Ok(r) => eprintln!(
+                    "[{}] endpoint={} status=connect-{}",
+                    gw.label,
+                    r.endpoint.as_deref().unwrap_or(&gw.host),
+                    r.connect_status.unwrap_or("no-response")
+                ),
+                Err(e) => eprintln!("[{}] endpoint={} error: {e}", gw.label, gw.host),
+            }
+        }
+        let all_ok = outcomes
+            .iter()
+            .all(|(_, res)| matches!(res, Ok(r) if r.connect_status.is_some()));
+        return if all_ok {
+            Ok(())
+        } else {
+            std::process::exit(1);
+        };
     }
 
     if !multi {
@@ -227,7 +350,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(1);
             }
             Ok(r) if r.not_found => {
-                eprintln!("not found: {}", contract.as_deref().unwrap_or(&hex::encode(instance_id)));
+                let shown = contract.clone().unwrap_or_else(|| match &mode {
+                    RequestMode::Get { instance_id } => hex::encode(instance_id),
+                    RequestMode::Connect { desired_location } => desired_location.to_string(),
+                });
+                eprintln!("not found: {shown}");
                 std::process::exit(1);
             }
             Ok(r) => {
@@ -315,7 +442,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 fn query_gateway(
     gw: &Gateway,
-    instance_id: [u8; 32],
+    mode: &RequestMode,
     htl: usize,
     timeout_secs: u64,
 ) -> Result<QueryResult, Box<dyn std::error::Error>> {
@@ -423,30 +550,69 @@ fn query_gateway(
     send_symmetric(&sock, gateway, &outbound_key, &ack_bytes)?;
     vlog!("> handshake_ack sent bytes={}", ack_bytes.len());
 
-    // --- send a GET request ---
-    let tx = Transaction::new_random(TransactionType::Get);
-    let get_req = NetMessage::V1(NetMessageV1::Get(GetMsg::Request {
-        id: tx,
-        instance_id: freenet_stdlib::prelude::ContractInstanceId::new(instance_id),
-        fetch_contract: false,
-        htl,
-        visited: VisitedPeers::empty(),
-        subscribe: false,
-    }));
-    let get_bytes = bincode::serialize(&get_req)?;
-    let get_msg = SymmetricMessage {
+    // --- send a GET or CONNECT request ---
+    let (tx, request_msg, request_label) = match mode {
+        RequestMode::Get { instance_id } => {
+            let tx = Transaction::new_random(TransactionType::Get);
+            let req = NetMessage::V1(NetMessageV1::Get(GetMsg::Request {
+                id: tx,
+                instance_id: freenet_stdlib::prelude::ContractInstanceId::new(*instance_id),
+                fetch_contract: false,
+                htl,
+                visited: VisitedPeers::empty(),
+                subscribe: false,
+            }));
+            (tx, req, "GET")
+        }
+        RequestMode::Connect { desired_location } => {
+            let tx = Transaction::new_random(TransactionType::Connect);
+            let mut secret_bytes = [0u8; 32];
+            getrandom(&mut secret_bytes);
+            let secret = StaticSecret::from(secret_bytes);
+            let public = PublicKey::from(&secret);
+            let request = ConnectRequest {
+                desired_location: Location(*desired_location),
+                joiner: PeerKeyLocation {
+                    pub_key: TransportPublicKey(public.as_bytes().to_vec()),
+                    peer_addr: PeerAddr::Unknown,
+                },
+                ttl: htl.min(u8::MAX as usize) as u8,
+                visited: VisitedPeers::empty(),
+                uphill_budget: 8,
+            };
+            vlog!("> CONNECT joiner_pubkey={}", hex::encode(public.as_bytes()));
+            vlog!(
+                ">   desired_location={desired_location} ttl={} uphill_budget=8 joiner_addr=unknown",
+                request.ttl
+            );
+            let req = NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request {
+                id: tx,
+                payload: request,
+            }));
+            (tx, req, "CONNECT")
+        }
+    };
+    let req_bytes = bincode::serialize(&request_msg)?;
+    let req_msg = SymmetricMessage {
         packet_id: 1,
         confirm_receipt: vec![ack_msg.packet_id],
-        payload: SymmetricMessagePayload::ShortMessage { payload: get_bytes },
+        payload: SymmetricMessagePayload::ShortMessage { payload: req_bytes },
     };
-    let get_packet = bincode::serialize(&get_msg)?;
-    send_symmetric(&sock, gateway, &outbound_key, &get_packet)?;
-    vlog!("> GET tx={}", tx.id);
-    vlog!(">   instance={}", hex::encode(instance_id));
-    vlog!(
-        ">   fetch_contract=false htl={htl} subscribe=false packet_bytes={}",
-        get_packet.len()
-    );
+    let req_packet = bincode::serialize(&req_msg)?;
+    send_symmetric(&sock, gateway, &outbound_key, &req_packet)?;
+    vlog!("> {request_label} tx={}", tx.id);
+    match mode {
+        RequestMode::Get { instance_id } => {
+            vlog!(">   instance={}", hex::encode(instance_id));
+            vlog!(
+                ">   fetch_contract=false htl={htl} subscribe=false packet_bytes={}",
+                req_packet.len()
+            );
+        }
+        RequestMode::Connect { .. } => {
+            vlog!(">   packet_bytes={}", req_packet.len());
+        }
+    }
 
     // --- listen for responses ---
     vlog!("* waiting for response ({timeout_secs}s)");
@@ -602,6 +768,19 @@ fn handle_payload(
             if payload.len() >= 8 {
                 let outer = u32::from_le_bytes(payload[0..4].try_into().unwrap());
                 let inner = u32::from_le_bytes(payload[4..8].try_into().unwrap());
+                if outer == 0 && inner == 0 {
+                    match bincode::deserialize::<NetMessage>(payload) {
+                        Ok(NetMessage::V1(NetMessageV1::Connect(connect))) => {
+                            return handle_connect(connect, from_addr, query)
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            vlog!("< unrecognized Connect message: {e} ({} bytes)", payload.len());
+                            vlog!("<   payload prefix: {}", hex_preview(payload, 32));
+                            return false;
+                        }
+                    }
+                }
                 if outer == 0 && inner == 2 {
                     match bincode::deserialize::<NetMessage>(payload) {
                         Ok(NetMessage::V1(NetMessageV1::Get(get))) => {
@@ -743,6 +922,60 @@ fn handle_payload(
                 query.state = Some(candidate.to_vec());
                 return true;
             }
+            false
+        }
+    }
+}
+
+fn fmt_peer(p: &PeerKeyLocation) -> String {
+    let addr = match &p.peer_addr {
+        PeerAddr::Unknown => "<unknown>".to_string(),
+        PeerAddr::Known(a) => a.to_string(),
+    };
+    format!("pubkey={} addr={addr}", hex::encode(&p.pub_key.0))
+}
+
+fn handle_connect(
+    msg: ConnectMsg,
+    from_addr: std::net::SocketAddr,
+    query: &mut QueryResult,
+) -> bool {
+    match msg {
+        ConnectMsg::ObservedAddress { id, address } => {
+            clog!("< connect ObservedAddress tx={} from={from_addr} address={address}", id.id);
+            false
+        }
+        ConnectMsg::Response { id, payload } => {
+            let acceptor = fmt_peer(&payload.acceptor);
+            clog!("< connect Response tx={} from={from_addr} acceptor=({acceptor})", id.id);
+            query.connect_status = Some("response");
+            true
+        }
+        ConnectMsg::Rejected {
+            id,
+            desired_location,
+        } => {
+            clog!(
+                "< connect Rejected tx={} from={from_addr} desired_location={}",
+                id.id,
+                desired_location.0
+            );
+            query.connect_status = Some("rejected");
+            true
+        }
+        ConnectMsg::ConnectFailed {
+            id,
+            failed_acceptor_addr,
+        } => {
+            clog!(
+                "< connect ConnectFailed tx={} from={from_addr} failed_acceptor_addr={failed_acceptor_addr}",
+                id.id
+            );
+            query.connect_status = Some("connect-failed");
+            true
+        }
+        ConnectMsg::Request { id, payload } => {
+            vlog!("< connect Request tx={} from={from_addr} desired={}", id.id, payload.desired_location.0);
             false
         }
     }
@@ -976,6 +1209,17 @@ fn getrandom(buf: &mut [u8]) {
     use std::io::Read;
     let mut f = std::fs::File::open("/dev/urandom").expect("/dev/urandom");
     f.read_exact(buf).expect("read urandom");
+}
+
+fn location_from_bytes(bytes: &[u8]) -> f64 {
+    // Same location derivation as freenet-core Location::from(instance_id).
+    let mut location = 0.0;
+    let mut divisor = 256.0;
+    for byte in bytes {
+        location += *byte as f64 / divisor;
+        divisor *= 256.0;
+    }
+    if location == 0.0 { 0.0 } else { location }
 }
 
 fn bs58_decode(s: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {

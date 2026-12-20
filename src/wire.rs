@@ -335,9 +335,67 @@ pub enum GetMsg {
     },
 }
 
+// ---------- connect operation (operations/connect.rs, connect/wire.rs) ----------
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct Location(pub f64);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransportPublicKey(#[serde(with = "serde_bytes")] pub Vec<u8>);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum PeerAddr {
+    Unknown,
+    Known(SocketAddr),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerKeyLocation {
+    pub pub_key: TransportPublicKey,
+    pub peer_addr: PeerAddr,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ConnectRequest {
+    pub desired_location: Location,
+    pub joiner: PeerKeyLocation,
+    pub ttl: u8,
+    pub visited: VisitedPeers,
+    pub uphill_budget: u8,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ConnectResponse {
+    pub acceptor: PeerKeyLocation,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum ConnectMsg {
+    Request {
+        id: Transaction,
+        payload: ConnectRequest,
+    },
+    Response {
+        id: Transaction,
+        payload: ConnectResponse,
+    },
+    ObservedAddress {
+        id: Transaction,
+        address: SocketAddr,
+    },
+    Rejected {
+        id: Transaction,
+        desired_location: Location,
+    },
+    ConnectFailed {
+        id: Transaction,
+        failed_acceptor_addr: SocketAddr,
+    },
+}
+
 // ---------- net message (message.rs) ----------
-// Only the variants needed for a GET client are fully typed; others are opaque
-// placeholders so variant indices stay aligned for deserializing real traffic.
+// Vendor variants are kept in wire order; unknown payload shapes are opaque
+// so variant indices stay aligned while decoding real traffic.
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct OpaqueMessage(#[serde(with = "serde_bytes")] pub Vec<u8>);
@@ -349,7 +407,7 @@ pub enum NetMessage {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum NetMessageV1 {
-    Connect(OpaqueMessage),         // 0
+    Connect(ConnectMsg),            // 0
     Put(OpaqueMessage),             // 1
     Get(GetMsg),                    // 2
     Subscribe(OpaqueMessage),       // 3

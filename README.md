@@ -6,7 +6,9 @@ public gateways. No local node or WebSocket API required.
 ## Usage
 
 ```bash
-cargo run --release -- <contract-id-base58> [options]
+cargo run --release -- [options] <contract-id-base58>          # default GET
+cargo run --release -- get [options] <contract-id-base58>
+cargo run --release -- connect [options] <contract-id-base58|location>
 ```
 
 ```
@@ -14,11 +16,13 @@ cargo run --release -- <contract-id-base58> [options]
     --raw              Write raw state bytes to stdout
     --max-bytes N      Limit text/hexdump output (default: 1024)
     --gateway G,P      Use HOST:PORT,PUBKEYHEX instead of defaults (repeatable)
-    --htl N            Hops-to-live for the GET request (default: 10)
+    --htl N            Hops-to-live (default: 10; TTL for connect)
     --timeout SECS     Per-gateway response deadline (default: 15)
 ```
 
-With no contract id, a random one is queried.
+With no contract id, a random one is queried. `connect` takes a contract id
+(location derived from it), an explicit location in `[0, 1]` like `0.433`, or
+omits it for a random location; returned CONNECT messages are printed to stderr.
 
 By default all known public gateways are queried. A one-line summary per
 gateway is printed to stderr (`status`, reported `hops`, bytes, digest), and the
@@ -30,7 +34,8 @@ preview, and `--raw` writes the exact bytes.
 
 ## Notes
 
-- Read-only GET; no PUT/UPDATE/SUBSCRIBE and no local node/WebSocket support.
+- GET is read-only; `connect` is only a diagnostic probe and does not complete
+  a peer connection. No PUT/UPDATE/SUBSCRIBE or local node/WebSocket support.
 - `hops` is reported by the gateway/responder; the protocol does not prove
   which node stored the state.
 - Direct UDP to a gateway, not private.
