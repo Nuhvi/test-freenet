@@ -34,6 +34,11 @@ gateway is printed to stderr (`status`, reported `hops`, bytes, digest), and the
 state is written once to stdout if the gateways agree. Mismatches or failures
 exit non-zero. With a single `--gateway`, the state is simply printed.
 
+For multi-gateway `connect`, success means at least one gateway produced a
+terminal CONNECT response (or, with `--dial`, at least one direct acceptor
+connection succeeded). Peers must pass the same bidirectional protocol-version
+compatibility check as freenet-core.
+
 Output is curl-like: valid UTF-8 is printed as-is, binary state as a hexdump
 preview, and `--raw` writes the exact bytes.
 

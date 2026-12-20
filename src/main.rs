@@ -5,7 +5,10 @@ mod wire;
 
 use std::net::UdpSocket;
 use std::time::Duration;
-use transport::{build_intro, getrandom, recv_decrypted, send_symmetric, symmetric_key};
+use transport::{
+    build_intro, check_compatible, getrandom, recv_decrypted, send_symmetric, symmetric_key,
+    version_summary,
+};
 use wire::{
     ConnectMsg, ConnectRequest, GetMsg, GetMsgResult, GetStreamingPayload, Location, NetMessage,
     NetMessageV1, OutboundConnection, OutboundConnectionV2, PeerAddr, PeerKeyLocation,
@@ -370,11 +373,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ),
             }
         }
-        let all_ok = outcomes.iter().all(|(_, res)| match res {
-            Ok(r) if r.connect_status.is_some() => !dial_acceptor || matches!(r.dial, Some(Ok(_))),
+        let any_ok = outcomes.iter().any(|(_, res)| match res {
+            Ok(r) => {
+                if dial_acceptor {
+                    matches!(r.dial, Some(Ok(_)))
+                } else {
+                    r.connect_status.is_some()
+                }
+            }
             _ => false,
         });
-        return if all_ok {
+        return if any_ok {
             Ok(())
         } else {
             std::process::exit(1);
@@ -560,7 +569,13 @@ fn query_gateway(
     );
     vlog!("<   observed_external_addr={remote_addr}");
     if let Some(v) = remote_version {
-        vlog!("<   gateway_protoc_version={}", hex::encode(v));
+        let info = check_compatible(&v)
+            .map_err(|e| format!("gateway protocol version incompatible: {e}"))?;
+        vlog!(
+            "<   gateway_protoc_version={} wire={}",
+            info,
+            hex::encode(v)
+        );
     }
 
     let outbound_key = symmetric_key(&outbound_key_bytes)?;
@@ -786,8 +801,12 @@ fn query_gateway(
                 );
                 match &outcome {
                     Ok(info) => {
+                        let version_text = info
+                            .remote_version
+                            .map(|v| version_summary(&v))
+                            .unwrap_or_else(|| "?".into());
                         clog!(
-                            "< dial {} via={} peer={} peer_pubkey={} pong={}",
+                            "< dial {} via={} peer={} peer_pubkey={} pong={} version={version_text}",
                             term::green("connected"),
                             info.via,
                             info.remote_addr,
@@ -797,9 +816,6 @@ fn query_gateway(
                         vlog!("< dial stats {}", info.diagnostics);
                         if let Some(observed) = info.observed_self_addr {
                             vlog!("< dial observed_self={observed}");
-                        }
-                        if let Some(version) = info.remote_version {
-                            vlog!("< dial remote_version={}", hex::encode(version));
                         }
                     }
                     Err(e) => clog!("< dial {}: {e}", term::red("failed")),

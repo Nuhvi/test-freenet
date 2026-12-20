@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::transport::{
-    PROTOC_VERSION, build_intro, decrypt_intro, decrypt_symmetric_packet, getrandom,
-    send_symmetric, symmetric_key,
+    PROTOC_VERSION, build_intro, check_compatible, decrypt_intro, decrypt_symmetric_packet,
+    getrandom, send_symmetric, symmetric_key, version_summary,
 };
 use crate::wire::{
     OutboundConnection, OutboundConnectionV2, PeerAddr, PeerKeyLocation, SymmetricMessage,
@@ -29,19 +29,21 @@ pub struct DialDiagnostics {
     pub acks_received: u32,
     pub confirmations_received: u32,
     pub responder_acks_sent: u32,
+    pub versions_rejected: u32,
 }
 
 impl fmt::Display for DialDiagnostics {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "sent={} recv={} intros={} acks={} confirms={} responder_acks={}",
+            "sent={} recv={} intros={} acks={} confirms={} responder_acks={} ver_reject={}",
             self.intros_sent,
             self.packets_received,
             self.intros_decrypted,
             self.acks_received,
             self.confirmations_received,
-            self.responder_acks_sent
+            self.responder_acks_sent,
+            self.versions_rejected
         )
     }
 }
@@ -68,8 +70,10 @@ struct TargetState {
     resp_in_key: Option<[u8; 16]>,
     resp_out_key: Option<[u8; 16]>,
     resp_ack_msg: Option<Vec<u8>>,
+    resp_remote_version: Option<[u8; 8]>,
     resp_done: bool,
 
+    reject_reason: Option<String>,
     diag: DialDiagnostics,
 }
 
@@ -127,7 +131,9 @@ pub fn dial_acceptors(
             resp_in_key: None,
             resp_out_key: None,
             resp_ack_msg: None,
+            resp_remote_version: None,
             resp_done: false,
+            reject_reason: None,
             diag: DialDiagnostics::default(),
         });
     }
@@ -200,55 +206,81 @@ pub fn dial_acceptors(
                 match decrypt_intro(joiner_secret, &packet) {
                     Ok((version, peer_out_key)) => {
                         st.diag.intros_decrypted += 1;
-                        log_line(
-                            verbose,
-                            label,
-                            format_args!(
-                                "< dial intro from={from} version={} peer_key={}",
-                                hex::encode(&version),
-                                hex::encode(peer_out_key)
-                            ),
-                        );
-                        if st.resp_in_key.is_none() {
-                            let mut our_in = [0u8; 16];
-                            getrandom(&mut our_in);
-                            let ack = SymmetricMessage {
-                                packet_id: 0,
-                                confirm_receipt: Vec::new(),
-                                payload: SymmetricMessagePayload::AckConnectionV2 {
-                                    connection: OutboundConnectionV2 {
-                                        key: our_in,
-                                        remote_addr: from,
-                                        protoc_version: PROTOC_VERSION,
-                                    },
-                                },
-                            };
-                            let ack_bytes = bincode::serialize(&ack)
-                                .map_err(|e| format!("serialize dial ack: {e}"))?;
-                            st.resp_in_key = Some(our_in);
-                            st.resp_out_key = Some(peer_out_key);
-                            st.resp_ack_msg = Some(ack_bytes);
-                            log_line(
-                                verbose,
-                                label,
-                                format_args!(
-                                    "> dial responder ack to={from} inbound_key={}",
-                                    hex::encode(our_in)
-                                ),
-                            );
-                        }
-                        let out_key_bytes = st.resp_out_key.expect("set with resp_in_key");
-                        let out_cipher =
-                            symmetric_key(&out_key_bytes).map_err(|e| e.to_string())?;
-                        let ack_bytes = st.resp_ack_msg.as_ref().expect("set above");
-                        if let Err(e) = send_symmetric(sock, from, &out_cipher, ack_bytes) {
-                            log_line(
-                                verbose,
-                                label,
-                                format_args!("> dial responder ack to={from} send error: {e}"),
-                            );
-                        } else {
-                            st.diag.responder_acks_sent += 1;
+                        let version_arr: Option<[u8; 8]> = version.as_slice().try_into().ok();
+                        let compatibility = match version_arr {
+                            Some(v) => check_compatible(&v).map(|info| (v, info)),
+                            None => Err(format!("invalid version length {}", version.len())),
+                        };
+                        match compatibility {
+                            Ok((_, info)) => {
+                                st.resp_remote_version = version_arr;
+                                log_line(
+                                    verbose,
+                                    label,
+                                    format_args!(
+                                        "< dial intro from={from} version={} peer_key={}",
+                                        info,
+                                        hex::encode(peer_out_key)
+                                    ),
+                                );
+                                if st.resp_in_key.is_none() {
+                                    let mut our_in = [0u8; 16];
+                                    getrandom(&mut our_in);
+                                    let ack = SymmetricMessage {
+                                        packet_id: 0,
+                                        confirm_receipt: Vec::new(),
+                                        payload: SymmetricMessagePayload::AckConnectionV2 {
+                                            connection: OutboundConnectionV2 {
+                                                key: our_in,
+                                                remote_addr: from,
+                                                protoc_version: PROTOC_VERSION,
+                                            },
+                                        },
+                                    };
+                                    let ack_bytes = bincode::serialize(&ack)
+                                        .map_err(|e| format!("serialize dial ack: {e}"))?;
+                                    st.resp_in_key = Some(our_in);
+                                    st.resp_out_key = Some(peer_out_key);
+                                    st.resp_ack_msg = Some(ack_bytes);
+                                    log_line(
+                                        verbose,
+                                        label,
+                                        format_args!(
+                                            "> dial responder ack to={from} inbound_key={}",
+                                            hex::encode(our_in)
+                                        ),
+                                    );
+                                }
+                                let out_key_bytes = st.resp_out_key.expect("set with resp_in_key");
+                                let out_cipher =
+                                    symmetric_key(&out_key_bytes).map_err(|e| e.to_string())?;
+                                let ack_bytes = st.resp_ack_msg.as_ref().expect("set above");
+                                if let Err(e) = send_symmetric(sock, from, &out_cipher, ack_bytes) {
+                                    log_line(
+                                        verbose,
+                                        label,
+                                        format_args!(
+                                            "> dial responder ack to={from} send error: {e}"
+                                        ),
+                                    );
+                                } else {
+                                    st.diag.responder_acks_sent += 1;
+                                }
+                            }
+                            Err(e) => {
+                                st.diag.versions_rejected += 1;
+                                st.reject_reason = Some(e.clone());
+                                let version_text = version_arr
+                                    .map(|v| version_summary(&v))
+                                    .unwrap_or_else(|| hex::encode(&version));
+                                log_line(
+                                    verbose,
+                                    label,
+                                    format_args!(
+                                        "* dial intro from={from} version={version_text} rejected: {e}"
+                                    ),
+                                );
+                            }
                         }
                     }
                     Err(e) => {
@@ -306,31 +338,54 @@ pub fn dial_acceptors(
                                         },
                                 } => {
                                     st.diag.acks_received += 1;
-                                    log_line(
-                                        verbose,
-                                        label,
-                                        format_args!(
-                                            "< dial ack_v2 from={from} key={} observed_self={observed_self} version={}",
-                                            hex::encode(key),
-                                            hex::encode(protoc_version)
-                                        ),
-                                    );
-                                    send_dial_confirmation(
-                                        sock,
-                                        st.remote_addr,
-                                        msg.packet_id,
-                                        key,
-                                        &st.outbound_in_key,
-                                        verbose,
-                                        label,
-                                    )?;
-                                    st.outbound_observed_self = Some(observed_self);
-                                    st.outbound_remote_version = Some(protoc_version);
-                                    st.outbound_done = true;
-                                    selected = Some((idx, key, st.outbound_in_key, "outbound-ack"));
-                                    break 'dial;
+                                    match check_compatible(&protoc_version) {
+                                        Ok(version) => {
+                                            log_line(
+                                                verbose,
+                                                label,
+                                                format_args!(
+                                                    "< dial ack_v2 from={from} key={} observed_self={observed_self} version={}",
+                                                    hex::encode(key),
+                                                    version
+                                                ),
+                                            );
+                                            send_dial_confirmation(
+                                                sock,
+                                                st.remote_addr,
+                                                msg.packet_id,
+                                                key,
+                                                &st.outbound_in_key,
+                                                verbose,
+                                                label,
+                                            )?;
+                                            st.outbound_observed_self = Some(observed_self);
+                                            st.outbound_remote_version = Some(protoc_version);
+                                            st.outbound_done = true;
+                                            selected = Some((
+                                                idx,
+                                                key,
+                                                st.outbound_in_key,
+                                                "outbound-ack",
+                                            ));
+                                            break 'dial;
+                                        }
+                                        Err(e) => {
+                                            st.diag.versions_rejected += 1;
+                                            st.reject_reason = Some(e.clone());
+                                            log_line(
+                                                verbose,
+                                                label,
+                                                format_args!(
+                                                    "< dial ack_v2 from={from} version={} rejected: {e}",
+                                                    version_summary(&protoc_version)
+                                                ),
+                                            );
+                                        }
+                                    }
                                 }
                                 SymmetricMessagePayload::AckConnection { result: Err(e) } => {
+                                    st.reject_reason =
+                                        Some(format!("acceptor rejected connection: {e}"));
                                     log_line(
                                         verbose,
                                         label,
@@ -407,25 +462,33 @@ pub fn dial_acceptors(
         remote_addr: st.remote_addr,
         remote_pubkey: st.remote_pubkey,
         observed_self_addr: st.outbound_observed_self,
-        remote_version: st.outbound_remote_version,
+        remote_version: st.outbound_remote_version.or(st.resp_remote_version),
         via,
         pong,
         diagnostics: st.diag,
     })
 }
 
+fn target_detail(s: &TargetState) -> String {
+    let mut detail = format!("{}({})", s.remote_addr, s.diag);
+    if let Some(reason) = &s.reject_reason {
+        detail.push_str(&format!(" reason={reason}"));
+    }
+    detail
+}
+
 fn format_dial_failure(states: &[TargetState], timeout: Duration) -> String {
     if states.len() == 1 {
         return format!(
-            "direct dial to {} timed out after {:.1}s ({})",
+            "direct dial to {} timed out after {:.1}s: {}",
             states[0].remote_addr,
             timeout.as_secs_f64(),
-            states[0].diag
+            target_detail(&states[0])
         );
     }
     let details = states
         .iter()
-        .map(|s| format!("{}({})", s.remote_addr, s.diag))
+        .map(target_detail)
         .collect::<Vec<_>>()
         .join("; ");
     format!(
