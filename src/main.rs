@@ -1,4 +1,5 @@
 mod dial;
+mod term;
 mod transport;
 mod wire;
 
@@ -37,11 +38,7 @@ macro_rules! vlog {
     ($($t:tt)*) => {
         if crate::verbose() {
             let label = crate::GATEWAY_LABEL.lock().unwrap();
-            if label.is_empty() {
-                eprintln!($($t)*);
-            } else {
-                eprintln!("[{}] {}", *label, format_args!($($t)*));
-            }
+            eprintln!("{}", crate::term::labeled(&label, format_args!($($t)*)));
         }
     };
 }
@@ -49,11 +46,7 @@ macro_rules! vlog {
 macro_rules! clog {
     ($($t:tt)*) => {{
         let label = crate::GATEWAY_LABEL.lock().unwrap();
-        if label.is_empty() {
-            eprintln!($($t)*);
-        } else {
-            eprintln!("[{}] {}", *label, format_args!($($t)*));
-        }
+        eprintln!("{}", crate::term::labeled(&label, format_args!($($t)*)));
     }};
 }
 
@@ -304,18 +297,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return match &outcomes[0].1 {
                 Ok(r) => {
                     if r.connect_status.is_none() {
-                        eprintln!("error: no CONNECT response");
+                        eprintln!("{}", term::error("no CONNECT response"));
                         std::process::exit(1);
                     }
                     if dial_acceptor {
                         match &r.dial {
                             Some(Ok(_)) => {}
                             Some(Err(e)) => {
-                                eprintln!("error: direct dial failed: {e}");
+                                eprintln!("{}", term::error(format!("direct dial failed: {e}")));
                                 std::process::exit(1);
                             }
                             None => {
-                                eprintln!("error: no acceptor to dial");
+                                eprintln!("{}", term::error("no acceptor to dial"));
                                 std::process::exit(1);
                             }
                         }
@@ -323,7 +316,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Ok(())
                 }
                 Err(e) => {
-                    eprintln!("error: {e}");
+                    eprintln!("{}", term::error(e));
                     if e.contains("timed out") {
                         std::process::exit(2);
                     }
@@ -338,24 +331,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let dial_text = if dial_acceptor {
                         match &r.dial {
                             Some(Ok(info)) => format!(
-                                " dial=connected via={} peer={} pong={}",
-                                info.via, info.remote_addr, info.pong
+                                " dial={} via={} peer={} pong={}",
+                                term::status("connected"),
+                                info.via,
+                                info.remote_addr,
+                                info.pong
                             ),
-                            Some(Err(e)) => format!(" dial=failed:{e}"),
-                            None => " dial=not-attempted".to_string(),
+                            Some(Err(e)) => {
+                                format!(" dial={}:{e}", term::status("failed"))
+                            }
+                            None => format!(" dial={}", term::status("not-attempted")),
                         }
                     } else {
                         String::new()
                     };
+                    let status = r.connect_status.unwrap_or("no-response");
                     eprintln!(
-                        "[{}] endpoint={} status=connect-{}{}",
-                        gw.label,
-                        r.endpoint.as_deref().unwrap_or(&gw.host),
-                        r.connect_status.unwrap_or("no-response"),
-                        dial_text
+                        "{}",
+                        term::labeled(
+                            &gw.label,
+                            format_args!(
+                                "endpoint={} status=connect-{}{}",
+                                r.endpoint.as_deref().unwrap_or(&gw.host),
+                                term::status(status),
+                                dial_text
+                            )
+                        )
                     );
                 }
-                Err(e) => eprintln!("[{}] endpoint={} error: {e}", gw.label, gw.host),
+                Err(e) => eprintln!(
+                    "{}",
+                    term::labeled(
+                        &gw.label,
+                        format_args!("endpoint={} {}", gw.host, term::error(e))
+                    )
+                ),
             }
         }
         let all_ok = outcomes.iter().all(|(_, res)| match res {
@@ -374,8 +384,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return match &outcomes[0].1 {
             Ok(r) if r.aborted => {
                 eprintln!(
-                    "error: request aborted by network tx={}",
-                    r.key.as_deref().unwrap_or("?")
+                    "{}",
+                    term::error(format!(
+                        "request aborted by network tx={}",
+                        r.key.as_deref().unwrap_or("?")
+                    ))
                 );
                 std::process::exit(1);
             }
@@ -384,7 +397,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     RequestMode::Get { instance_id } => hex::encode(instance_id),
                     RequestMode::Connect { desired_location } => desired_location.to_string(),
                 });
-                eprintln!("not found: {shown}");
+                eprintln!("{}", term::not_found(shown));
                 std::process::exit(1);
             }
             Ok(r) => {
@@ -394,7 +407,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(())
             }
             Err(e) => {
-                eprintln!("error: {e}");
+                eprintln!("{}", term::error(e));
                 if e.contains("timed out") {
                     std::process::exit(2);
                 }
@@ -424,16 +437,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .unwrap_or_else(|| "-".into());
                 let hops = r.hops.map(|h| h.to_string()).unwrap_or_else(|| "?".into());
                 eprintln!(
-                    "[{}] endpoint={} status={} hops={} bytes={} digest={}",
-                    gw.label,
-                    r.endpoint.as_deref().unwrap_or(&gw.host),
-                    status,
-                    hops,
-                    bytes,
-                    digest
+                    "{}",
+                    term::labeled(
+                        &gw.label,
+                        format_args!(
+                            "endpoint={} status={} hops={} bytes={} digest={}",
+                            r.endpoint.as_deref().unwrap_or(&gw.host),
+                            term::status(status),
+                            hops,
+                            bytes,
+                            digest
+                        )
+                    )
                 );
             }
-            Err(e) => eprintln!("[{}] endpoint={} error: {e}", gw.label, gw.host),
+            Err(e) => eprintln!(
+                "{}",
+                term::labeled(
+                    &gw.label,
+                    format_args!("endpoint={} {}", gw.host, term::error(e))
+                )
+            ),
         }
     }
 
@@ -454,7 +478,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     if mismatch {
-        eprintln!("error: gateways returned different state");
+        eprintln!("{}", term::error("gateways returned different state"));
         all_agree = false;
     }
     if let Some(state) = first_state {
@@ -557,7 +581,8 @@ fn query_gateway(
 
     // --- send a GET or CONNECT request ---
     let mut joiner_secret: Option<StaticSecret> = None;
-    let (tx, request_msg, request_label) = match mode {
+    let mut joiner_pubkey_hex: Option<String> = None;
+    let (tx, request_msg) = match mode {
         RequestMode::Get { instance_id } => {
             let tx = Transaction::new_random(TransactionType::Get);
             let req = NetMessage::V1(NetMessageV1::Get(GetMsg::Request {
@@ -568,7 +593,7 @@ fn query_gateway(
                 visited: VisitedPeers::empty(),
                 subscribe: false,
             }));
-            (tx, req, "GET")
+            (tx, req)
         }
         RequestMode::Connect { desired_location } => {
             let tx = Transaction::new_random(TransactionType::Connect);
@@ -577,6 +602,7 @@ fn query_gateway(
             let secret = StaticSecret::from(secret_bytes);
             let public = PublicKey::from(&secret);
             joiner_secret = Some(secret);
+            joiner_pubkey_hex = Some(hex::encode(public.as_bytes()));
             let request = ConnectRequest {
                 desired_location: Location(*desired_location),
                 joiner: PeerKeyLocation {
@@ -587,16 +613,11 @@ fn query_gateway(
                 visited: VisitedPeers::empty(),
                 uphill_budget: 8,
             };
-            vlog!("> CONNECT joiner_pubkey={}", hex::encode(public.as_bytes()));
-            vlog!(
-                ">   desired_location={desired_location} ttl={} uphill_budget=8 joiner_addr=unknown",
-                request.ttl
-            );
             let req = NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request {
                 id: tx,
                 payload: request,
             }));
-            (tx, req, "CONNECT")
+            (tx, req)
         }
     };
     let req_bytes = bincode::serialize(&request_msg)?;
@@ -607,17 +628,31 @@ fn query_gateway(
     };
     let req_packet = bincode::serialize(&req_msg)?;
     send_symmetric(&sock, gateway, &outbound_key, &req_packet)?;
-    vlog!("> {request_label} tx={}", tx.id);
     match mode {
         RequestMode::Get { instance_id } => {
-            vlog!(">   instance={}", hex::encode(instance_id));
+            clog!(
+                "> {} tx={} instance={} htl={htl}",
+                term::bold("GET"),
+                tx.id,
+                hex::encode(instance_id)
+            );
             vlog!(
-                ">   fetch_contract=false htl={htl} subscribe=false packet_bytes={}",
+                ">   fetch_contract=false subscribe=false packet_bytes={}",
                 req_packet.len()
             );
         }
-        RequestMode::Connect { .. } => {
-            vlog!(">   packet_bytes={}", req_packet.len());
+        RequestMode::Connect { desired_location } => {
+            let ttl = htl.min(u8::MAX as usize) as u8;
+            clog!(
+                "> {} tx={} desired_location={desired_location} ttl={ttl} uphill_budget=8",
+                term::bold("CONNECT"),
+                tx.id
+            );
+            vlog!(
+                ">   joiner_pubkey={} joiner_addr=unknown packet_bytes={}",
+                joiner_pubkey_hex.as_deref().unwrap_or("?"),
+                req_packet.len()
+            );
         }
     }
 
@@ -711,12 +746,14 @@ fn query_gateway(
         }
         if let (Some(acceptor), Some(secret)) = (result.acceptor.clone(), joiner_secret.as_ref()) {
             let dial_timeout = Duration::from_secs(timeout_secs.clamp(1, 3));
+            clog!("> dial acceptor=({})", fmt_peer(&acceptor));
             let outcome =
                 dial::dial_acceptor(&sock, &acceptor, secret, dial_timeout, verbose(), &gw.label);
             match &outcome {
                 Ok(info) => {
                     clog!(
-                        "< dial connected via={} peer={} peer_pubkey={} pong={}",
+                        "< dial {} via={} peer={} peer_pubkey={} pong={}",
+                        term::green("connected"),
                         info.via,
                         info.remote_addr,
                         hex::encode(info.remote_pubkey),
@@ -729,7 +766,7 @@ fn query_gateway(
                         vlog!("< dial remote_version={}", hex::encode(version));
                     }
                 }
-                Err(e) => clog!("< dial failed: {e}"),
+                Err(e) => clog!("< dial {}: {e}", term::red("failed")),
             }
             result.dial = Some(outcome);
         }
@@ -981,7 +1018,8 @@ fn handle_connect(
     match msg {
         ConnectMsg::ObservedAddress { id, address } => {
             clog!(
-                "< connect ObservedAddress tx={} from={from_addr} address={address}",
+                "< connect {} tx={} from={from_addr} address={address}",
+                term::cyan("ObservedAddress"),
                 id.id
             );
             false
@@ -989,7 +1027,8 @@ fn handle_connect(
         ConnectMsg::Response { id, payload } => {
             let acceptor = fmt_peer(&payload.acceptor);
             clog!(
-                "< connect Response tx={} from={from_addr} acceptor=({acceptor})",
+                "< connect {} tx={} from={from_addr} acceptor=({acceptor})",
+                term::green("Response"),
                 id.id
             );
             query.connect_status = Some("response");
@@ -1001,7 +1040,8 @@ fn handle_connect(
             desired_location,
         } => {
             clog!(
-                "< connect Rejected tx={} from={from_addr} desired_location={}",
+                "< connect {} tx={} from={from_addr} desired_location={}",
+                term::yellow("Rejected"),
                 id.id,
                 desired_location.0
             );
@@ -1013,7 +1053,8 @@ fn handle_connect(
             failed_acceptor_addr,
         } => {
             clog!(
-                "< connect ConnectFailed tx={} from={from_addr} failed_acceptor_addr={failed_acceptor_addr}",
+                "< connect {} tx={} from={from_addr} failed_acceptor_addr={failed_acceptor_addr}",
+                term::red("ConnectFailed"),
                 id.id
             );
             query.connect_status = Some("connect-failed");
@@ -1142,9 +1183,16 @@ fn handle_get(
 fn emit_state(bytes: &[u8]) {
     if verbose() {
         let preview: String = bytes.iter().take(120).map(|b| format!("{b:02x}")).collect();
+        let label = GATEWAY_LABEL.lock().unwrap();
         eprintln!(
-            "< state_preview: {preview}{}",
-            if bytes.len() > 120 { "..." } else { "" }
+            "{}",
+            term::labeled(
+                &label,
+                format_args!(
+                    "< state_preview: {preview}{}",
+                    if bytes.len() > 120 { "..." } else { "" }
+                )
+            )
         );
     }
 
@@ -1169,8 +1217,11 @@ fn emit_state(bytes: &[u8]) {
         drop(out);
         if truncated {
             eprintln!(
-                "... ({} bytes total, truncated to {max}; use --raw or --max-bytes N)",
-                bytes.len()
+                "{}",
+                term::dim(format!(
+                    "... ({} bytes total, truncated to {max}; use --raw or --max-bytes N)",
+                    bytes.len()
+                ))
             );
         }
     } else {
@@ -1205,8 +1256,11 @@ fn emit_state(bytes: &[u8]) {
         drop(out);
         if bytes.len() > show {
             eprintln!(
-                "... ({} bytes total; use --raw to dump full bytes, or --max-bytes N for a larger preview)",
-                bytes.len()
+                "{}",
+                term::dim(format!(
+                    "... ({} bytes total; use --raw to dump full bytes, or --max-bytes N for a larger preview)",
+                    bytes.len()
+                ))
             );
         }
     }

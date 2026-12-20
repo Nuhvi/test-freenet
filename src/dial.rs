@@ -32,11 +32,7 @@ fn log_line(verbose: bool, label: &str, args: std::fmt::Arguments<'_>) {
     if !verbose {
         return;
     }
-    if label.is_empty() {
-        eprintln!("{args}");
-    } else {
-        eprintln!("[{label}] {args}");
-    }
+    eprintln!("{}", crate::term::labeled(label, args));
 }
 
 const PING_SEQUENCE: u64 = 4242;
