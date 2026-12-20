@@ -232,6 +232,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut received_ids: Vec<u32> = Vec::new();
     let mut streams: std::collections::BTreeMap<u32, StreamState> =
         std::collections::BTreeMap::new();
+    let mut stream_txs: std::collections::BTreeMap<u32, Transaction> =
+        std::collections::BTreeMap::new();
+    let mut outgoing_acks: Vec<(Transaction, wire::StreamId)> = Vec::new();
     let mut got_terminal = false;
     while std::time::Instant::now() < deadline {
         let (plain, _from_addr) = match recv_decrypted(&sock, &inbound_sym_key_bytes) {
@@ -260,7 +263,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         };
         received_ids.push(msg.packet_id);
-        let terminal = handle_payload(&msg.payload, &mut streams);
+        let terminal = handle_payload(
+            &msg.payload,
+            &mut streams,
+            &mut stream_txs,
+            &mut outgoing_acks,
+            &tx,
+        );
+        for (id, stream_id) in outgoing_acks.drain(..) {
+            let ack_msg = NetMessage::V1(NetMessageV1::Get(GetMsg::ResponseStreamingAck {
+                id,
+                stream_id,
+            }));
+            let ack_bytes = bincode::serialize(&ack_msg)?;
+            let sym = SymmetricMessage {
+                packet_id: 1000 + received_ids.len() as u32,
+                confirm_receipt: received_ids.iter().copied().rev().take(20).collect(),
+                payload: SymmetricMessagePayload::ShortMessage { payload: ack_bytes },
+            };
+            let _ = send_symmetric(
+                &sock,
+                gateway,
+                &outbound_key,
+                &bincode::serialize(&sym)?,
+            );
+            vlog!("> response_streaming_ack stream={}", stream_id.0);
+        }
 
         // Ack anything we receive so the gateway doesn't retransmit forever.
         let ack = SymmetricMessage {
@@ -292,23 +320,82 @@ struct StreamState {
     last_reported: u64,
 }
 
+const WIRE_ZSTD_PREFIX: [u8; 4] = [1, 0, 0, 0];
+const WIRE_ZSTD_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+fn maybe_decompress(
+    wire: &[u8],
+) -> Result<std::borrow::Cow<'_, [u8]>, Box<dyn std::error::Error>> {
+    use std::io::Read;
+    if !wire.starts_with(&WIRE_ZSTD_PREFIX) {
+        return Ok(std::borrow::Cow::Borrowed(wire));
+    }
+    let mut dec = zstd::stream::read::Decoder::new(&wire[4..])?;
+    let mut out = Vec::new();
+    let mut limited = dec.by_ref().take((WIRE_ZSTD_MAX_BYTES + 1) as u64);
+    limited.read_to_end(&mut out)?;
+    if out.len() > WIRE_ZSTD_MAX_BYTES {
+        return Err("decompressed payload exceeds limit".into());
+    }
+    if out.starts_with(&WIRE_ZSTD_PREFIX) {
+        return Err("nested compressed frame".into());
+    }
+    Ok(std::borrow::Cow::Owned(out))
+}
+
+fn hex_preview(bytes: &[u8], n: usize) -> String {
+    bytes
+        .iter()
+        .take(n)
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn handle_payload(
     payload: &SymmetricMessagePayload,
     streams: &mut std::collections::BTreeMap<u32, StreamState>,
+    stream_txs: &mut std::collections::BTreeMap<u32, Transaction>,
+    outgoing_acks: &mut Vec<(Transaction, wire::StreamId)>,
+    our_tx: &Transaction,
 ) -> bool {
     match payload {
         SymmetricMessagePayload::ShortMessage { payload } => {
+            let decompressed = match maybe_decompress(payload) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("error: failed to decompress short message: {e}");
+                    vlog!("< raw short bytes: {}", hex_preview(payload, 24));
+                    return false;
+                }
+            };
+            let payload: &[u8] = &decompressed;
             if payload.len() >= 8 {
                 let outer = u32::from_le_bytes(payload[0..4].try_into().unwrap());
                 let inner = u32::from_le_bytes(payload[4..8].try_into().unwrap());
                 if outer == 0 && inner == 2 {
                     match bincode::deserialize::<NetMessage>(payload) {
-                        Ok(NetMessage::V1(NetMessageV1::Get(get))) => return handle_get(get),
+                        Ok(NetMessage::V1(NetMessageV1::Get(get))) => {
+                            return handle_get(get, streams, stream_txs, outgoing_acks)
+                        }
                         Ok(_) => {}
                         Err(e) => {
                             eprintln!("error: failed to decode Get response: {e}");
+                            vlog!("< payload prefix: {}", hex_preview(payload, 32));
                             return false;
                         }
+                    }
+                }
+                if outer == 0 && inner == 5 {
+                    if let Ok(NetMessage::V1(NetMessageV1::Aborted(tx))) =
+                        bincode::deserialize::<NetMessage>(payload)
+                    {
+                        if tx.id == our_tx.id {
+                            eprintln!("error: request aborted by network tx={}", tx.id);
+                            std::process::exit(1);
+                        }
+                        vlog!("< message Aborted tx={}", tx.id);
+                        return false;
                     }
                 }
                 let name = match (outer, inner) {
@@ -325,6 +412,9 @@ fn handle_payload(
                     _ => "Unknown",
                 };
                 vlog!("< message {name} ({} bytes)", payload.len());
+                if name == "Unknown" {
+                    vlog!("<   payload prefix: {}", hex_preview(payload, 32));
+                }
                 return false;
             }
             vlog!("< message short ({} bytes)", payload.len());
@@ -367,15 +457,28 @@ fn handle_payload(
                     buf.extend_from_slice(frag);
                 }
                 buf.truncate(total as usize);
-                match bincode::deserialize::<GetStreamingPayload>(&buf) {
+                // Try both streamed payload shapes: plain Get and code-hash-first.
+                if let Ok(p) = bincode::deserialize::<GetStreamingPayload>(&buf) {
+                    let state_len = p.value.state.as_ref().map(|s| s.size()).unwrap_or(0);
+                    let has_contract = p.value.contract.is_some();
+                    vlog!("< response Get Found (streamed) key={}", p.key);
+                    vlog!("< state_bytes={state_len} has_contract={has_contract}");
+                    if let Some(sid) = stream_txs.get(&stream_id.0) {
+                        outgoing_acks.push((*sid, *stream_id));
+                    }
+                    if let Some(state) = &p.value.state {
+                        emit_state(state.as_ref());
+                    }
+                    return true;
+                }
+                match bincode::deserialize::<wire::GetCodeHashStreamingPayload>(&buf) {
                     Ok(p) => {
-                        let state_len = p.value.state.as_ref().map(|s| s.size()).unwrap_or(0);
-                        let has_contract = p.value.contract.is_some();
-                        vlog!("< response Get Found (streamed) key={}", p.key);
-                        vlog!("< state_bytes={state_len} has_contract={has_contract}");
-                        if let Some(state) = &p.value.state {
-                            emit_state(state.as_ref());
+                        vlog!("< response Get CodeHash (streamed) key={}", p.key);
+                        vlog!("< state_bytes={}", p.state.size());
+                        if let Some(sid) = stream_txs.get(&stream_id.0) {
+                            outgoing_acks.push((*sid, *stream_id));
                         }
+                        emit_state(p.state.as_ref());
                         return true;
                     }
                     Err(e) => {
@@ -388,7 +491,12 @@ fn handle_payload(
     }
 }
 
-fn handle_get(get: GetMsg) -> bool {
+fn handle_get(
+    get: GetMsg,
+    _streams: &mut std::collections::BTreeMap<u32, StreamState>,
+    stream_txs: &mut std::collections::BTreeMap<u32, Transaction>,
+    _outgoing_acks: &mut Vec<(Transaction, wire::StreamId)>,
+) -> bool {
     match get {
         GetMsg::Response {
             id,
@@ -415,9 +523,24 @@ fn handle_get(get: GetMsg) -> bool {
                 std::process::exit(1);
             }
         },
-        GetMsg::ForwardingAck { id, instance_id } => {
-            vlog!("< forwarding_ack tx={} instance={instance_id}", id.id);
-            false
+        GetMsg::ResponseCodeHash {
+            id,
+            instance_id,
+            key,
+            state,
+            params: _,
+            hop_count,
+        } => {
+            vlog!(
+                "< response Get CodeHash tx={} hops={hop_count} key={key}",
+                id.id
+            );
+            vlog!(
+                "<   instance={instance_id} state_bytes={}",
+                state.size()
+            );
+            emit_state(state.as_ref());
+            true
         }
         GetMsg::ResponseStreaming {
             id,
@@ -432,6 +555,61 @@ fn handle_get(get: GetMsg) -> bool {
             vlog!("<   key={key}");
             vlog!(
                 "<   stream_id={} total_bytes={total_size} includes_contract={includes_contract}",
+                stream_id.0
+            );
+            stream_txs.insert(stream_id.0, id);
+            false
+        }
+        GetMsg::ResponseCodeHashStreaming {
+            id,
+            instance_id,
+            stream_id,
+            key,
+            total_size,
+            hop_count,
+        } => {
+            vlog!("< response Get CodeHashStreaming tx={} hops={hop_count}", id.id);
+            vlog!("<   instance={instance_id} key={key}");
+            vlog!(
+                "<   stream_id={} total_bytes={total_size}",
+                stream_id.0
+            );
+            stream_txs.insert(stream_id.0, id);
+            false
+        }
+        GetMsg::ResponseStreamingAck { id, stream_id } => {
+            vlog!("< response Get ResponseStreamingAck tx={} stream={}", id.id, stream_id.0);
+            false
+        }
+        GetMsg::ForwardingAck { id, instance_id } => {
+            vlog!("< forwarding_ack tx={} instance={instance_id}", id.id);
+            false
+        }
+        GetMsg::FetchCode { id, code_hash } => {
+            vlog!("< response Get FetchCode tx={} code_hash={code_hash}", id.id);
+            false
+        }
+        GetMsg::CodeResponse {
+            id,
+            code_hash,
+            code,
+        } => {
+            vlog!(
+                "< response Get CodeResponse tx={} code_hash={code_hash} bytes={}",
+                id.id,
+                code.as_ref().map(|c| c.len()).unwrap_or(0)
+            );
+            false
+        }
+        GetMsg::CodeResponseStreaming {
+            id,
+            code_hash,
+            stream_id,
+            total_size,
+        } => {
+            vlog!(
+                "< response Get CodeResponseStreaming tx={} code_hash={code_hash} stream={} total_bytes={total_size}",
+                id.id,
                 stream_id.0
             );
             false
