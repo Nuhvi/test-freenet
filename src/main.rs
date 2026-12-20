@@ -26,15 +26,24 @@ fn max_bytes() -> usize {
     MAX_BYTES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-macro_rules! vlog {
-    ($($t:tt)*) => {
-        if crate::verbose() { eprintln!($($t)*); }
-    };
+static GATEWAY_LABEL: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+fn set_gateway_label(label: &str) {
+    *GATEWAY_LABEL.lock().unwrap() = label.to_owned();
 }
 
-// Gateway: gw1.freenet.org
-const GATEWAY_ADDR: &str = "5.9.111.215:31337";
-const GATEWAY_PUBKEY_HEX: &str = "25836988b1d2449f7971a3c553dc896619a170d9c6ad46e75c2443778d70585a";
+macro_rules! vlog {
+    ($($t:tt)*) => {
+        if crate::verbose() {
+            let label = crate::GATEWAY_LABEL.lock().unwrap();
+            if label.is_empty() {
+                eprintln!($($t)*);
+            } else {
+                eprintln!("[{}] {}", *label, format_args!($($t)*));
+            }
+        }
+    };
+}
 
 // Protocol version 0.2.178, min compatible 0.2.157, format 1
 const PROTOC_VERSION: [u8; 8] = [0xFF, 0, 2, 0, 178, 0, 157, 1];
@@ -44,11 +53,81 @@ const PACKET_TYPE_SYMMETRIC: u8 = 0x02;
 const NONCE_SIZE: usize = 12;
 const MAX_PACKET: usize = 1200;
 
+#[derive(Clone)]
+struct Gateway {
+    label: String,
+    host: String,
+    pubkey_hex: String,
+}
+
+fn default_gateways() -> Vec<Gateway> {
+    // Mirrors freenet-core FALLBACK_GATEWAYS in config.rs (and
+    // https://freenet.org/keys/gateways.toml).
+    vec![
+        Gateway {
+            label: "gw1".into(),
+            host: "gw1.freenet.org:31337".into(),
+            pubkey_hex:
+                "25836988b1d2449f7971a3c553dc896619a170d9c6ad46e75c2443778d70585a".into(),
+        },
+        Gateway {
+            label: "gw2".into(),
+            host: "gw2.freenet.org:31338".into(),
+            pubkey_hex:
+                "a7e93b2b0f6c353a66a115b618547bcb739353f4640f1431cae91833beaf690c".into(),
+        },
+        Gateway {
+            label: "gw3".into(),
+            host: "gw3.freenet.org:31336".into(),
+            pubkey_hex:
+                "0d4a65d85b0772d46878668ecbad74332aa599dbea947969eb6c99def5adbb62".into(),
+        },
+    ]
+}
+
+fn parse_gateway_arg(s: &str) -> Result<Gateway, Box<dyn std::error::Error>> {
+    let (host, pubkey) = s
+        .split_once(',')
+        .ok_or_else(|| format!("--gateway expects HOST:PORT,PUBKEYHEX, got {s:?}"))?;
+    let pubkey = pubkey.trim();
+    let bytes = hex::decode(pubkey).map_err(|e| format!("invalid gateway pubkey hex: {e}"))?;
+    if bytes.len() != 32 {
+        return Err(format!(
+            "gateway pubkey must be 32 bytes (64 hex chars), got {} bytes",
+            bytes.len()
+        )
+        .into());
+    }
+    let host = host.trim();
+    if host.is_empty() {
+        return Err("empty gateway address".into());
+    }
+    Ok(Gateway {
+        label: host.to_owned(),
+        host: host.to_owned(),
+        pubkey_hex: pubkey.to_lowercase(),
+    })
+}
+
+#[derive(Default)]
+struct QueryResult {
+    found: bool,
+    not_found: bool,
+    aborted: bool,
+    state: Option<Vec<u8>>,
+    hops: Option<usize>,
+    key: Option<String>,
+    endpoint: Option<String>,
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut verbose = false;
     let mut raw = false;
     let mut max_bytes: usize = 1024;
     let mut contract: Option<String> = None;
+    let mut gateways: Vec<Gateway> = Vec::new();
+    let mut htl: usize = 10;
+    let mut timeout_secs: u64 = 15;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -58,13 +137,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let v = args.next().ok_or("--max-bytes requires a value")?;
                 max_bytes = v.parse().map_err(|_| format!("invalid --max-bytes: {v}"))?;
             }
+            "--gateway" => {
+                let v = args.next().ok_or("--gateway requires HOST:PORT,PUBKEYHEX")?;
+                gateways.push(parse_gateway_arg(&v)?);
+            }
+            "--htl" => {
+                let v = args.next().ok_or("--htl requires a value")?;
+                htl = v.parse().map_err(|_| format!("invalid --htl: {v}"))?;
+            }
+            "--timeout" => {
+                let v = args.next().ok_or("--timeout requires seconds")?;
+                timeout_secs = v
+                    .parse()
+                    .map_err(|_| format!("invalid --timeout: {v}"))?;
+                if timeout_secs == 0 {
+                    return Err("--timeout must be >= 1".into());
+                }
+            }
             "-h" | "--help" => {
                 println!(
-                    "Usage: test-freenet [--verbose] [--raw] [--max-bytes N] [<contract-id-base58>]"
+                    "Usage: test-freenet [--verbose] [--raw] [--max-bytes N] [--gateway HOST:PORT,PUBKEY]... [--htl N] [--timeout SECS] [<contract-id-base58>]"
                 );
                 println!();
                 println!(
-                    "Fetches a contract's state from a Freenet gateway over UDP (no websocket)."
+                    "Fetches a contract's state from Freenet gateways over UDP (no websocket).\n\
+                     By default queries all known public gateways and compares the state."
                 );
                 println!();
                 println!("Options:");
@@ -73,6 +170,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!(
                     "      --max-bytes N  Max bytes to output (default: 1024, ignored with --raw)"
                 );
+                println!(
+                    "      --gateway H:P,K  Query this gateway (HOST:PORT,PUBKEYHEX); repeatable"
+                );
+                println!("      --htl N        Hops-to-live for GET requests (default: 10)");
+                println!("      --timeout SECS Per-gateway wait deadline (default: 15)");
                 return Ok(());
             }
             s if s.starts_with('-') => return Err(format!("unknown option: {s}").into()),
@@ -87,8 +189,143 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     VERBOSE.store(verbose, std::sync::atomic::Ordering::Relaxed);
     RAW.store(raw, std::sync::atomic::Ordering::Relaxed);
     MAX_BYTES.store(max_bytes, std::sync::atomic::Ordering::Relaxed);
-    let gateway: std::net::SocketAddr = GATEWAY_ADDR.parse()?;
-    let gateway_pub_bytes = hex::decode(GATEWAY_PUBKEY_HEX)?;
+
+    if gateways.is_empty() {
+        gateways = default_gateways();
+    }
+
+    let instance_id: [u8; 32] = if let Some(ref s) = contract {
+        let bytes = bs58_decode(s)?;
+        bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| format!("contract id must decode to 32 bytes, got {}", bytes.len()))?
+    } else {
+        let mut b = [0u8; 32];
+        getrandom(&mut b);
+        b
+    };
+
+    let multi = gateways.len() > 1;
+    let mut outcomes: Vec<(Gateway, Result<QueryResult, String>)> = Vec::new();
+    for gw in &gateways {
+        set_gateway_label(&gw.label);
+        if let Some(ref s) = contract {
+            vlog!("* querying contract: {s}");
+        } else {
+            vlog!("* querying random contract (pass a base58 contract id arg to query a real one)");
+        }
+        let res = query_gateway(gw, instance_id, htl, timeout_secs).map_err(|e| e.to_string());
+        outcomes.push((gw.clone(), res));
+    }
+
+    if !multi {
+        set_gateway_label(&gateways[0].label);
+        return match &outcomes[0].1 {
+            Ok(r) if r.aborted => {
+                eprintln!("error: request aborted by network tx={}", r.key.as_deref().unwrap_or("?"));
+                std::process::exit(1);
+            }
+            Ok(r) if r.not_found => {
+                eprintln!("not found: {}", contract.as_deref().unwrap_or(&hex::encode(instance_id)));
+                std::process::exit(1);
+            }
+            Ok(r) => {
+                if let Some(state) = &r.state {
+                    emit_state(state);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                if e.contains("timed out") {
+                    std::process::exit(2);
+                }
+                std::process::exit(1);
+            }
+        };
+    }
+
+    set_gateway_label("");
+    for (gw, res) in &outcomes {
+        match res {
+            Ok(r) => {
+                let status = if r.aborted {
+                    "aborted"
+                } else if r.not_found {
+                    "not-found"
+                } else if r.found {
+                    "found"
+                } else {
+                    "no-response"
+                };
+                let bytes = r.state.as_ref().map(|s| s.len()).unwrap_or(0);
+                let digest = r
+                    .state
+                    .as_ref()
+                    .map(|s| hex::encode(&blake3::hash(s).as_bytes()[..8]))
+                    .unwrap_or_else(|| "-".into());
+                let hops = r
+                    .hops
+                    .map(|h| h.to_string())
+                    .unwrap_or_else(|| "?".into());
+                eprintln!(
+                    "[{}] endpoint={} status={} hops={} bytes={} digest={}",
+                    gw.label,
+                    r.endpoint.as_deref().unwrap_or(&gw.host),
+                    status,
+                    hops,
+                    bytes,
+                    digest
+                );
+            }
+            Err(e) => eprintln!("[{}] endpoint={} error: {e}", gw.label, gw.host),
+        }
+    }
+
+    let mut all_agree = true;
+    let mut first_state: Option<&[u8]> = None;
+    let mut mismatch = false;
+    for (_, res) in &outcomes {
+        match res {
+            Ok(r) if r.found && r.state.is_some() => {
+                let state = r.state.as_deref().unwrap();
+                match first_state {
+                    None => first_state = Some(state),
+                    Some(prev) if prev != state => mismatch = true,
+                    _ => {}
+                }
+            }
+            _ => all_agree = false,
+        }
+    }
+    if mismatch {
+        eprintln!("error: gateways returned different state");
+        all_agree = false;
+    }
+    if let Some(state) = first_state {
+        emit_state(state);
+    }
+    if all_agree {
+        Ok(())
+    } else {
+        std::process::exit(1);
+    }
+}
+
+fn query_gateway(
+    gw: &Gateway,
+    instance_id: [u8; 32],
+    htl: usize,
+    timeout_secs: u64,
+) -> Result<QueryResult, Box<dyn std::error::Error>> {
+    use std::net::ToSocketAddrs;
+    let gateway = gw
+        .host
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| format!("could not resolve gateway {}", gw.host))?;
+    let gateway_pub_bytes = hex::decode(&gw.pubkey_hex)?;
     let gateway_pub = PublicKey::from(<[u8; 32]>::try_from(gateway_pub_bytes.as_slice())?);
 
     // The symmetric key the gateway will use to SEND to us (we decrypt with this).
@@ -118,8 +355,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     intro_packet.extend_from_slice(ephemeral_public.as_bytes());
     intro_packet.extend_from_slice(&ct);
 
-    vlog!("* connect gateway={gateway}");
-    vlog!("* gateway_pubkey={GATEWAY_PUBKEY_HEX}");
+    vlog!("* connect gateway={gateway} host={}", gw.host);
+    vlog!("* gateway_pubkey={}", gw.pubkey_hex);
     vlog!("* local_inbound_key={}", hex::encode(inbound_sym_key_bytes));
 
     let sock = UdpSocket::bind("0.0.0.0:0")?;
@@ -188,25 +425,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // --- send a GET request ---
     let tx = Transaction::new_random(TransactionType::Get);
-    let instance_id: [u8; 32] = if let Some(ref s) = contract {
-        let bytes = bs58_decode(s)?;
-        let arr: [u8; 32] = bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| format!("contract id must decode to 32 bytes, got {}", bytes.len()))?;
-        vlog!("* querying contract: {s}");
-        arr
-    } else {
-        let mut b = [0u8; 32];
-        getrandom(&mut b);
-        vlog!("* querying random contract (pass a base58 contract id arg to query a real one)");
-        b
-    };
     let get_req = NetMessage::V1(NetMessageV1::Get(GetMsg::Request {
         id: tx,
         instance_id: freenet_stdlib::prelude::ContractInstanceId::new(instance_id),
         fetch_contract: false,
-        htl: 10,
+        htl,
         visited: VisitedPeers::empty(),
         subscribe: false,
     }));
@@ -221,14 +444,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     vlog!("> GET tx={}", tx.id);
     vlog!(">   instance={}", hex::encode(instance_id));
     vlog!(
-        ">   fetch_contract=false htl=10 subscribe=false packet_bytes={}",
+        ">   fetch_contract=false htl={htl} subscribe=false packet_bytes={}",
         get_packet.len()
     );
 
     // --- listen for responses ---
-    vlog!("* waiting for response (15s)");
+    vlog!("* waiting for response ({timeout_secs}s)");
     sock.set_read_timeout(Some(Duration::from_secs(5)))?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
     let mut received_ids: Vec<u32> = Vec::new();
     let mut streams: std::collections::BTreeMap<u32, StreamState> =
         std::collections::BTreeMap::new();
@@ -236,6 +459,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::collections::BTreeMap::new();
     let mut outgoing_acks: Vec<(Transaction, wire::StreamId)> = Vec::new();
     let mut got_terminal = false;
+    let mut result = QueryResult::default();
+    result.endpoint = Some(gateway.to_string());
     while std::time::Instant::now() < deadline {
         let (plain, from_addr) = match recv_decrypted(&sock, &inbound_sym_key_bytes) {
             Ok(v) => v,
@@ -270,6 +495,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &mut outgoing_acks,
             &tx,
             from_addr,
+            &mut result,
         );
 
         for (id, stream_id) in outgoing_acks.drain(..) {
@@ -308,10 +534,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if !got_terminal {
-        eprintln!("error: timed out waiting for response");
-        std::process::exit(2);
+        return Err("timed out waiting for response".into());
     }
-    Ok(())
+    Ok(result)
 }
 
 #[derive(Default)]
@@ -361,6 +586,7 @@ fn handle_payload(
     outgoing_acks: &mut Vec<(Transaction, wire::StreamId)>,
     our_tx: &Transaction,
     from_addr: std::net::SocketAddr,
+    query: &mut QueryResult,
 ) -> bool {
     match payload {
         SymmetricMessagePayload::ShortMessage { payload } => {
@@ -379,7 +605,7 @@ fn handle_payload(
                 if outer == 0 && inner == 2 {
                     match bincode::deserialize::<NetMessage>(payload) {
                         Ok(NetMessage::V1(NetMessageV1::Get(get))) => {
-                            return handle_get(get, stream_txs, outgoing_acks, from_addr)
+                            return handle_get(get, stream_txs, outgoing_acks, from_addr, query)
                         }
                         Ok(_) => {}
                         Err(e) => {
@@ -394,8 +620,10 @@ fn handle_payload(
                         bincode::deserialize::<NetMessage>(payload)
                     {
                         if tx.id == our_tx.id {
-                            eprintln!("error: request aborted by network tx={}", tx.id);
-                            std::process::exit(1);
+                            vlog!("< request aborted by network tx={}", tx.id);
+                            query.aborted = true;
+                            query.key = Some(tx.id.to_string());
+                            return true;
                         }
                         vlog!("< message Aborted tx={}", tx.id);
                         return false;
@@ -482,7 +710,7 @@ fn handle_payload(
                 if let Ok(NetMessage::V1(NetMessageV1::Get(get))) =
                     bincode::deserialize::<NetMessage>(candidate)
                 {
-                    return handle_get(get, stream_txs, outgoing_acks, from_addr);
+                    return handle_get(get, stream_txs, outgoing_acks, from_addr, query);
                 }
                 // Best-effort decode of known streamed payload shapes; anything
                 // unfamiliar is emitted as raw bytes (UTF-8 text or hexdump).
@@ -491,9 +719,9 @@ fn handle_payload(
                     let has_contract = p.value.contract.is_some();
                     vlog!("< response Get Found (streamed) key={}", p.key);
                     vlog!("< state_bytes={state_len} has_contract={has_contract}");
-                    if let Some(state) = &p.value.state {
-                        emit_state(state.as_ref());
-                    }
+                    query.found = true;
+                    query.key = Some(p.key.to_string());
+                    query.state = p.value.state.as_ref().map(|s| s.as_ref().to_vec());
                     return true;
                 }
                 if let Ok(p) =
@@ -501,7 +729,9 @@ fn handle_payload(
                 {
                     vlog!("< response Get CodeHash (streamed) key={}", p.key);
                     vlog!("< state_bytes={}", p.state.size());
-                    emit_state(p.state.as_ref());
+                    query.found = true;
+                    query.key = Some(p.key.to_string());
+                    query.state = Some(p.state.as_ref().to_vec());
                     return true;
                 }
                 vlog!(
@@ -509,7 +739,8 @@ fn handle_payload(
                     buf.len(),
                     hex_preview(&buf, 16)
                 );
-                emit_state(candidate);
+                query.found = true;
+                query.state = Some(candidate.to_vec());
                 return true;
             }
             false
@@ -522,6 +753,7 @@ fn handle_get(
     stream_txs: &mut std::collections::BTreeMap<u32, Transaction>,
     _outgoing_acks: &mut Vec<(Transaction, wire::StreamId)>,
     from_addr: std::net::SocketAddr,
+    query: &mut QueryResult,
 ) -> bool {
     match get {
         GetMsg::Response {
@@ -538,18 +770,20 @@ fn handle_get(
                     id.id
                 );
                 vlog!("< state_bytes={state_len} has_contract={has_contract}");
-                if let Some(state) = &value.state {
-                    emit_state(state.as_ref());
-                }
+                query.found = true;
+                query.hops = Some(hop_count);
+                query.key = Some(key.to_string());
+                query.state = value.state.as_ref().map(|s| s.as_ref().to_vec());
                 true
             }
             GetMsgResult::NotFound => {
                 vlog!(
-                    "< response Get NotFound tx={} hops={hop_count} from={from_addr}",
+                    "< response Get NotFound tx={} hops={hop_count} from={from_addr} instance={instance_id}",
                     id.id
                 );
-                eprintln!("not found: {instance_id}");
-                std::process::exit(1);
+                query.not_found = true;
+                query.hops = Some(hop_count);
+                true
             }
         },
         GetMsg::ResponseCodeHash {
@@ -568,7 +802,10 @@ fn handle_get(
                 "<   instance={instance_id} state_bytes={}",
                 state.size()
             );
-            emit_state(state.as_ref());
+            query.found = true;
+            query.hops = Some(hop_count);
+            query.key = Some(key.to_string());
+            query.state = Some(state.as_ref().to_vec());
             true
         }
         GetMsg::ResponseStreaming {
