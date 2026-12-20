@@ -18,11 +18,14 @@ cargo run --release -- connect [options] <contract-id-base58|location>
     --gateway G,P      Use HOST:PORT,PUBKEYHEX instead of defaults (repeatable)
     --htl N            Hops-to-live (default: 10; TTL for connect)
     --timeout SECS     Per-gateway response deadline (default: 15)
+    --dial             After CONNECT Response, dial the acceptor directly
 ```
 
 With no contract id, a random one is queried. `connect` takes a contract id
 (location derived from it), an explicit location in `[0, 1]` like `0.433`, or
 omits it for a random location; returned CONNECT messages are printed to stderr.
+With `--dial`, the client also attempts the UDP transport handshake to the
+acceptor using the same socket and prints the result.
 
 By default all known public gateways are queried. A one-line summary per
 gateway is printed to stderr (`status`, reported `hops`, bytes, digest), and the
@@ -34,8 +37,10 @@ preview, and `--raw` writes the exact bytes.
 
 ## Notes
 
-- GET is read-only; `connect` is only a diagnostic probe and does not complete
-  a peer connection. No PUT/UPDATE/SUBSCRIBE or local node/WebSocket support.
+- GET is read-only; `connect` is only a diagnostic probe. `--dial` completes
+  the transport handshake and Ping/Pong to the acceptor but does not join the
+  ring or keep the connection alive. No PUT/UPDATE/SUBSCRIBE or local
+  node/WebSocket support.
 - `hops` is reported by the gateway/responder; the protocol does not prove
   which node stored the state.
 - Direct UDP to a gateway, not private.
