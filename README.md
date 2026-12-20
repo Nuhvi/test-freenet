@@ -8,7 +8,7 @@ public gateways. No local node or WebSocket API required.
 ```bash
 cargo run --release -- [options] <contract-id-base58>          # default GET
 cargo run --release -- get [options] <contract-id-base58>
-cargo run --release -- connect [options] <contract-id-base58|location>
+cargo run --release -- connect [options] <contract-id-base58|location|self>
 ```
 
 ```
@@ -19,15 +19,25 @@ cargo run --release -- connect [options] <contract-id-base58|location>
     --htl N            Hops-to-live (default: 10; TTL for connect)
     --timeout SECS     Per-gateway response deadline (default: 15)
     --dial             After CONNECT Response, dial the acceptor directly
+    --dial-timeout SECS     Per-acceptor direct dial deadline (default: 3)
+    --dial-interval-ms N    Intro retry interval during direct dial (default: 200)
+    --dial-attempts N       Max acceptors to dial per gateway transaction (default: 3)
+    --rounds N              CONNECT transactions per gateway when dialing fails (default: 2)
+    --round-delay-ms N      Pause between failed CONNECT rounds (default: 500)
 ```
 
 With no contract id, a random one is queried. `connect` takes a contract id
-(location derived from it), an explicit location in `[0, 1]` like `0.433`, or
-omits it for a random location; returned CONNECT messages are printed to stderr.
-With `--dial`, the client collects any extra `Response`s briefly, attempts the
-UDP transport handshake concurrently against the returned acceptor(s), and
-prints the result. Failures report per-acceptor counters
-(`sent`/`recv`/`intros`/`acks`/`confirms`).
+(location derived from it), an explicit location in `[0, 1]` like `0.433`,
+`self` (location derived from the gateway-observed external address), or omits
+it for a random location; returned CONNECT messages are printed to stderr.
+Targeting `self` usually improves acceptor acceptance because peer locations in
+Freenet are derived from addresses. With `--dial`, the client starts the UDP
+transport handshake as soon as the first `Response` arrives, keeps listening to
+the gateway and dials additional acceptors concurrently as further `Response`s
+arrive (`--dial-attempts` bounds acceptors per transaction). Failed acceptors trigger `ConnectFailed` on the same transaction,
+and failed transactions are retried in fresh rounds on the same gateway
+(`--rounds`, `--round-delay-ms`). Success requires a verified Ping/Pong. Failures
+report per-acceptor counters (`sent`/`recv`/`intros`/`acks`/`confirms`).
 
 By default all known public gateways are queried. A one-line summary per
 gateway is printed to stderr (`status`, reported `hops`, bytes, digest), and the
@@ -36,8 +46,9 @@ exit non-zero. With a single `--gateway`, the state is simply printed.
 
 For multi-gateway `connect`, success means at least one gateway produced a
 terminal CONNECT response (or, with `--dial`, at least one direct acceptor
-connection succeeded). Peers must pass the same bidirectional protocol-version
-compatibility check as freenet-core.
+connection succeeded). With `--dial`, remaining gateways are skipped after the
+first successful direct connection. Peers must pass the same bidirectional
+protocol-version compatibility check as freenet-core.
 
 Output is curl-like: valid UTF-8 is printed as-is, binary state as a hexdump
 preview, and `--raw` writes the exact bytes.
@@ -51,4 +62,6 @@ preview, and `--raw` writes the exact bytes.
 - `hops` is reported by the gateway/responder; the protocol does not prove
   which node stored the state.
 - Direct UDP to a gateway, not private.
+- `connect self --dial` is the recommended probe: it aims the CONNECT at the
+  location derived from this host's observed external address.
 - Protocol details are pinned in `src/wire.rs` and may change.

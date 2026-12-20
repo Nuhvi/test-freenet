@@ -82,21 +82,21 @@ pub fn check_compatible(remote_bytes: &[u8; 8]) -> Result<VersionInfo, String> {
     let local = parse_version(&PROTOC_VERSION);
     let remote = parse_version(remote_bytes);
 
-    if let Some(local_min) = local.min_compatible {
-        if remote.version < local_min {
-            return Err(format!(
-                "remote {} too old for our min_compatible {}.{}.{}",
-                remote, local_min.0, local_min.1, local_min.2
-            ));
-        }
+    if let Some(local_min) = local.min_compatible
+        && remote.version < local_min
+    {
+        return Err(format!(
+            "remote {} too old for our min_compatible {}.{}.{}",
+            remote, local_min.0, local_min.1, local_min.2
+        ));
     }
-    if let Some(remote_min) = remote.min_compatible {
-        if local.version < remote_min {
-            return Err(format!(
-                "our {} too old for remote's min_compatible {}.{}.{}",
-                local, remote_min.0, remote_min.1, remote_min.2
-            ));
-        }
+    if let Some(remote_min) = remote.min_compatible
+        && local.version < remote_min
+    {
+        return Err(format!(
+            "our {} too old for remote's min_compatible {}.{}.{}",
+            local, remote_min.0, remote_min.1, remote_min.2
+        ));
     }
     Ok(remote)
 }

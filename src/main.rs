@@ -120,7 +120,27 @@ struct QueryResult {
     dial: Option<Result<dial::DialInfo, String>>,
 }
 
-const CONNECT_COLLECT_WINDOW: Duration = Duration::from_millis(500);
+const DEFAULT_DIAL_TIMEOUT: Duration = Duration::from_secs(3);
+const DEFAULT_DIAL_INTERVAL: Duration = Duration::from_millis(200);
+const DEFAULT_DIAL_ATTEMPTS: usize = 3;
+const DEFAULT_ROUNDS: usize = 2;
+const DEFAULT_ROUND_DELAY: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Copy)]
+struct DialOptions {
+    timeout: Duration,
+    interval: Duration,
+    attempts: usize,
+    rounds: usize,
+    round_delay: Duration,
+}
+
+#[derive(Clone, Copy)]
+struct QueryOptions {
+    htl: usize,
+    timeout_secs: u64,
+    dial: Option<DialOptions>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Command {
@@ -130,7 +150,7 @@ enum Command {
 
 enum RequestMode {
     Get { instance_id: [u8; 32] },
-    Connect { desired_location: f64 },
+    Connect { desired_location: Option<f64> },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -143,6 +163,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut gateways: Vec<Gateway> = Vec::new();
     let mut htl: usize = 10;
     let mut timeout_secs: u64 = 15;
+    let mut dial_timeout = DEFAULT_DIAL_TIMEOUT;
+    let mut dial_interval = DEFAULT_DIAL_INTERVAL;
+    let mut dial_attempts = DEFAULT_DIAL_ATTEMPTS;
+    let mut rounds = DEFAULT_ROUNDS;
+    let mut round_delay = DEFAULT_ROUND_DELAY;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -170,6 +195,55 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     return Err("--timeout must be >= 1".into());
                 }
             }
+            "--dial-timeout" => {
+                let v = args.next().ok_or("--dial-timeout requires seconds")?;
+                let secs: f64 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --dial-timeout: {v}"))?;
+                if !secs.is_finite() || secs <= 0.0 {
+                    return Err("--dial-timeout must be > 0".into());
+                }
+                dial_timeout = Duration::from_secs_f64(secs);
+            }
+            "--dial-interval-ms" => {
+                let v = args
+                    .next()
+                    .ok_or("--dial-interval-ms requires milliseconds")?;
+                let ms: u64 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --dial-interval-ms: {v}"))?;
+                if ms == 0 {
+                    return Err("--dial-interval-ms must be >= 1".into());
+                }
+                dial_interval = Duration::from_millis(ms);
+            }
+            "--dial-attempts" => {
+                let v = args.next().ok_or("--dial-attempts requires a number")?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid --dial-attempts: {v}"))?;
+                if n == 0 {
+                    return Err("--dial-attempts must be >= 1".into());
+                }
+                dial_attempts = n;
+            }
+            "--rounds" => {
+                let v = args.next().ok_or("--rounds requires a number")?;
+                let n: usize = v.parse().map_err(|_| format!("invalid --rounds: {v}"))?;
+                if n == 0 {
+                    return Err("--rounds must be >= 1".into());
+                }
+                rounds = n;
+            }
+            "--round-delay-ms" => {
+                let v = args
+                    .next()
+                    .ok_or("--round-delay-ms requires milliseconds")?;
+                let ms: u64 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --round-delay-ms: {v}"))?;
+                round_delay = Duration::from_millis(ms);
+            }
             "-h" | "--help" => {
                 println!("Usage:");
                 println!(
@@ -179,7 +253,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "  test-freenet get [options] [<contract-id-base58>]                 # GET contract state"
                 );
                 println!(
-                    "  test-freenet connect [options] [<contract-id-base58|location>]    # CONNECT probe"
+                    "  test-freenet connect [options] [<contract-id-base58|location|self>] # CONNECT probe"
                 );
                 println!();
                 println!(
@@ -200,10 +274,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("      --htl N        Hops-to-live (default: 10; TTL for connect)");
                 println!("      --timeout SECS Per-gateway wait deadline (default: 15)");
                 println!("      --dial         After CONNECT Response, dial the acceptor directly");
+                println!(
+                    "      --dial-timeout SECS      Per-acceptor direct dial deadline (default: 3)"
+                );
+                println!(
+                    "      --dial-interval-ms N     Intro retry interval during direct dial (default: 200)"
+                );
+                println!(
+                    "      --dial-attempts N        Max acceptors to dial per gateway transaction (default: 3)"
+                );
+                println!(
+                    "      --rounds N               CONNECT transactions per gateway when dialing fails (default: 2)"
+                );
+                println!(
+                    "      --round-delay-ms N       Pause between failed CONNECT rounds (default: 500)"
+                );
                 println!();
                 println!(
                     "For connect, the positional argument can be a contract id (location derived\n\
-                     from it), an explicit location in [0, 1], or omitted for a random location."
+                     from it), an explicit location in [0, 1], 'self' (location from\n\
+                     the gateway-observed source address), or omitted for a random location."
                 );
                 return Ok(());
             }
@@ -237,15 +327,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mode = if connect_mode {
         let desired_location = match &contract {
+            Some(s) if s == "self" => None,
             Some(s) => match bs58_decode(s) {
-                Ok(bytes) if bytes.len() == 32 => location_from_bytes(&bytes),
+                Ok(bytes) if bytes.len() == 32 => Some(location_from_bytes(&bytes)),
                 _ => match s.parse::<f64>() {
                     Ok(v) if v.is_finite() && (0.0..=1.0).contains(&v) => {
-                        if v == 0.0 { 0.0 } else { v }
+                        Some(if v == 0.0 { 0.0 } else { v })
                     }
                     _ => {
                         return Err(format!(
-                            "connect expects a 32-byte base58 contract id or a location in [0, 1], got {s:?}"
+                            "connect expects a 32-byte base58 contract id, a location in [0, 1], or 'self', got {s:?}"
                         )
                         .into())
                     }
@@ -254,7 +345,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             None => {
                 let mut b = [0u8; 32];
                 getrandom(&mut b);
-                location_from_bytes(&b)
+                Some(location_from_bytes(&b))
             }
         };
         RequestMode::Connect { desired_location }
@@ -274,12 +365,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let multi = gateways.len() > 1;
+    let query_options = QueryOptions {
+        htl,
+        timeout_secs,
+        dial: dial_acceptor.then_some(DialOptions {
+            timeout: dial_timeout,
+            interval: dial_interval,
+            attempts: dial_attempts,
+            rounds,
+            round_delay,
+        }),
+    };
     let mut outcomes: Vec<(Gateway, Result<QueryResult, String>)> = Vec::new();
     for gw in &gateways {
         set_gateway_label(&gw.label);
         if connect_mode {
             if let RequestMode::Connect { desired_location } = &mode {
-                vlog!("* CONNECT desired_location={desired_location}");
+                match desired_location {
+                    Some(d) => vlog!("* CONNECT desired_location={d}"),
+                    None => vlog!("* CONNECT desired_location=self (from observed address)"),
+                }
             }
             if let Some(ref s) = contract {
                 vlog!("* target argument: {s}");
@@ -291,9 +396,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             vlog!("* querying random contract (pass a base58 contract id arg to query a real one)");
         }
-        let res =
-            query_gateway(gw, &mode, htl, timeout_secs, dial_acceptor).map_err(|e| e.to_string());
+        let res = query_gateway(gw, &mode, query_options).map_err(|e| e.to_string());
+        let dial_succeeded = matches!(res.as_ref().ok().and_then(|r| r.dial.as_ref()), Some(Ok(_)));
         outcomes.push((gw.clone(), res));
+        if connect_mode && dial_acceptor && dial_succeeded {
+            break;
+        }
     }
 
     if connect_mode {
@@ -406,7 +514,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(r) if r.not_found => {
                 let shown = contract.clone().unwrap_or_else(|| match &mode {
                     RequestMode::Get { instance_id } => hex::encode(instance_id),
-                    RequestMode::Connect { desired_location } => desired_location.to_string(),
+                    RequestMode::Connect { desired_location } => desired_location
+                        .map(|d| d.to_string())
+                        .unwrap_or_else(|| "self".into()),
                 });
                 eprintln!("{}", term::not_found(shown));
                 std::process::exit(1);
@@ -505,11 +615,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn query_gateway(
     gw: &Gateway,
     mode: &RequestMode,
-    htl: usize,
-    timeout_secs: u64,
-    dial_acceptor: bool,
+    opts: QueryOptions,
 ) -> Result<QueryResult, Box<dyn std::error::Error>> {
     use std::net::ToSocketAddrs;
+    let htl = opts.htl;
+    let timeout_secs = opts.timeout_secs;
+    let dial_opts = opts.dial;
     let gateway = gw
         .host
         .to_socket_addrs()?
@@ -596,235 +707,465 @@ fn query_gateway(
     send_symmetric(&sock, gateway, &outbound_key, &ack_bytes)?;
     vlog!("> handshake_ack sent bytes={}", ack_bytes.len());
 
-    // --- send a GET or CONNECT request ---
-    let mut joiner_secret: Option<StaticSecret> = None;
-    let mut joiner_pubkey_hex: Option<String> = None;
-    let (tx, request_msg) = match mode {
-        RequestMode::Get { instance_id } => {
-            let tx = Transaction::new_random(TransactionType::Get);
-            let req = NetMessage::V1(NetMessageV1::Get(GetMsg::Request {
-                id: tx,
-                instance_id: freenet_stdlib::prelude::ContractInstanceId::new(*instance_id),
-                fetch_contract: false,
-                htl,
-                visited: VisitedPeers::empty(),
-                subscribe: false,
-            }));
-            (tx, req)
-        }
+    // --- send a GET or CONNECT request, repeating failed CONNECT dials ---
+    let resolved_connect_location = match mode {
         RequestMode::Connect { desired_location } => {
-            let tx = Transaction::new_random(TransactionType::Connect);
-            let mut secret_bytes = [0u8; 32];
-            getrandom(&mut secret_bytes);
-            let secret = StaticSecret::from(secret_bytes);
-            let public = PublicKey::from(&secret);
-            joiner_secret = Some(secret);
-            joiner_pubkey_hex = Some(hex::encode(public.as_bytes()));
-            let request = ConnectRequest {
-                desired_location: Location(*desired_location),
-                joiner: PeerKeyLocation {
-                    pub_key: TransportPublicKey(public.as_bytes().to_vec()),
-                    peer_addr: PeerAddr::Unknown,
-                },
-                ttl: htl.min(u8::MAX as usize) as u8,
-                visited: VisitedPeers::empty(),
-                uphill_budget: 8,
-            };
-            let req = NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request {
-                id: tx,
-                payload: request,
-            }));
-            (tx, req)
+            Some(desired_location.unwrap_or_else(|| location_from_socket_addr(&remote_addr)))
         }
+        RequestMode::Get { .. } => None,
     };
-    let req_bytes = bincode::serialize(&request_msg)?;
-    let req_msg = SymmetricMessage {
-        packet_id: 1,
-        confirm_receipt: vec![ack_msg.packet_id],
-        payload: SymmetricMessagePayload::ShortMessage { payload: req_bytes },
-    };
-    let req_packet = bincode::serialize(&req_msg)?;
-    send_symmetric(&sock, gateway, &outbound_key, &req_packet)?;
-    match mode {
-        RequestMode::Get { instance_id } => {
-            clog!(
-                "> {} tx={} instance={} htl={htl}",
-                term::bold("GET"),
-                tx.id,
-                hex::encode(instance_id)
-            );
-            vlog!(
-                ">   fetch_contract=false subscribe=false packet_bytes={}",
-                req_packet.len()
-            );
-        }
-        RequestMode::Connect { desired_location } => {
-            let ttl = htl.min(u8::MAX as usize) as u8;
-            clog!(
-                "> {} tx={} desired_location={desired_location} ttl={ttl} uphill_budget=8",
-                term::bold("CONNECT"),
-                tx.id
-            );
-            vlog!(
-                ">   joiner_pubkey={} joiner_addr=unknown packet_bytes={}",
-                joiner_pubkey_hex.as_deref().unwrap_or("?"),
-                req_packet.len()
-            );
-        }
-    }
-
-    // --- listen for responses ---
-    vlog!("* waiting for response ({timeout_secs}s)");
-    let response_read_timeout = if dial_acceptor {
-        Duration::from_millis(100)
+    let joiner_secret: Option<StaticSecret> = if matches!(mode, RequestMode::Connect { .. }) {
+        let mut secret_bytes = [0u8; 32];
+        getrandom(&mut secret_bytes);
+        Some(StaticSecret::from(secret_bytes))
     } else {
-        Duration::from_secs(5)
+        None
     };
-    sock.set_read_timeout(Some(response_read_timeout))?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
-    let mut received_ids: Vec<u32> = Vec::new();
-    let mut streams: std::collections::BTreeMap<u32, StreamState> =
-        std::collections::BTreeMap::new();
-    let mut stream_txs: std::collections::BTreeMap<u32, Transaction> =
-        std::collections::BTreeMap::new();
-    let mut outgoing_acks: Vec<(Transaction, wire::StreamId)> = Vec::new();
-    let mut got_terminal = false;
-    let mut collection_deadline: Option<std::time::Instant> = None;
-    let mut result = QueryResult::default();
-    result.endpoint = Some(gateway.to_string());
-    while std::time::Instant::now() < deadline {
-        if let Some(collect_until) = collection_deadline {
-            if std::time::Instant::now() >= collect_until {
+    let mut exchange = GatewayExchange::new(&sock, gateway, &outbound_key, &inbound_sym_key_bytes)?;
+    let round_count = dial_opts.map_or(1, |d| d.rounds.max(1));
+    let round_delay = dial_opts.map_or(Duration::ZERO, |d| d.round_delay);
+    let mut last_dial_failure: Option<QueryResult> = None;
+    let mut last_round_error: Option<String> = None;
+
+    for round in 0..round_count {
+        if round > 0 && !round_delay.is_zero() {
+            std::thread::sleep(round_delay);
+        }
+        let (tx, request_msg) = match mode {
+            RequestMode::Get { instance_id } => {
+                let tx = Transaction::new_random(TransactionType::Get);
+                let req = NetMessage::V1(NetMessageV1::Get(GetMsg::Request {
+                    id: tx,
+                    instance_id: freenet_stdlib::prelude::ContractInstanceId::new(*instance_id),
+                    fetch_contract: false,
+                    htl,
+                    visited: VisitedPeers::empty(),
+                    subscribe: false,
+                }));
+                (tx, req)
+            }
+            RequestMode::Connect { .. } => {
+                let tx = Transaction::new_random(TransactionType::Connect);
+                let secret = joiner_secret
+                    .as_ref()
+                    .ok_or("missing joiner key for CONNECT")?;
+                let public = PublicKey::from(secret);
+                let desired_location =
+                    resolved_connect_location.ok_or("missing resolved CONNECT location")?;
+                let request = ConnectRequest {
+                    desired_location: Location(desired_location),
+                    joiner: PeerKeyLocation {
+                        pub_key: TransportPublicKey(public.as_bytes().to_vec()),
+                        peer_addr: PeerAddr::Unknown,
+                    },
+                    ttl: htl.min(u8::MAX as usize) as u8,
+                    visited: VisitedPeers::empty(),
+                    uphill_budget: 8,
+                };
+                let req = NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request {
+                    id: tx,
+                    payload: request,
+                }));
+                (tx, req)
+            }
+        };
+        let req_bytes = bincode::serialize(&request_msg)?;
+        let receipts = if exchange.received_ids.is_empty() {
+            vec![ack_msg.packet_id]
+        } else {
+            exchange.recent_receipts()
+        };
+        let req_len = exchange.send_payload_with_receipts(
+            SymmetricMessagePayload::ShortMessage { payload: req_bytes },
+            receipts,
+        )?;
+        match mode {
+            RequestMode::Get { instance_id } => {
+                clog!(
+                    "> {} tx={} instance={} htl={htl}",
+                    term::bold("GET"),
+                    tx.id,
+                    hex::encode(instance_id)
+                );
+                vlog!(">   fetch_contract=false subscribe=false packet_bytes={req_len}");
+            }
+            RequestMode::Connect { .. } => {
+                let desired_location = resolved_connect_location.unwrap_or(0.0);
+                let ttl = htl.min(u8::MAX as usize) as u8;
+                if round > 0 {
+                    vlog!("* CONNECT round {}/{}", round + 1, round_count);
+                }
+                clog!(
+                    "> {} tx={} desired_location={desired_location} ttl={ttl} uphill_budget=8",
+                    term::bold("CONNECT"),
+                    tx.id
+                );
+                let public = PublicKey::from(joiner_secret.as_ref().unwrap());
+                vlog!(
+                    ">   joiner_pubkey={} joiner_addr=unknown packet_bytes={req_len}",
+                    hex::encode(public.as_bytes())
+                );
+            }
+        }
+
+        if let Some(dial) = dial_opts {
+            let secret = joiner_secret
+                .as_ref()
+                .ok_or("missing joiner key for direct dial")?;
+            match run_connect_dial(gw, &sock, tx, secret, &mut exchange, timeout_secs, dial) {
+                Ok(result) => {
+                    if matches!(result.dial, Some(Ok(_))) {
+                        return Ok(result);
+                    }
+                    last_dial_failure = Some(result);
+                    if round + 1 < round_count {
+                        vlog!(
+                            "* CONNECT round {}/{} failed; retrying on same gateway",
+                            round + 1,
+                            round_count
+                        );
+                    }
+                }
+                Err(e) => {
+                    last_round_error = Some(e.to_string());
+                    if round + 1 < round_count {
+                        vlog!(
+                            "* CONNECT round {}/{} timed out; retrying on same gateway",
+                            round + 1,
+                            round_count
+                        );
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Non-dial response loop: GET or one-shot CONNECT probe.
+        vlog!("* waiting for response ({timeout_secs}s)");
+        sock.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
+        let mut got_terminal = false;
+        let mut result = QueryResult {
+            endpoint: Some(gateway.to_string()),
+            ..Default::default()
+        };
+        while std::time::Instant::now() < deadline {
+            let (packet, from_addr) = match crate::transport::recv_raw(&sock) {
+                Ok(v) => v,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => {
+                    vlog!("* recv error: {e}");
+                    continue;
+                }
+            };
+            let terminal = match exchange.handle_packet(&packet, from_addr, &tx, &mut result) {
+                Ok(t) => t,
+                Err(e) => {
+                    vlog!("* recv packet error: {e}");
+                    continue;
+                }
+            };
+            if terminal {
                 got_terminal = true;
                 break;
             }
         }
-        let (plain, from_addr) = match recv_decrypted(&sock, &inbound_sym_key_bytes) {
-            Ok(v) => v,
-            Err(e) => {
-                let msg = e.to_string();
-                if msg.contains("timed out")
-                    || msg.contains("WouldBlock")
-                    || msg.contains("os error 35")
-                    || msg.contains("10060")
-                {
-                    if got_terminal {
-                        break;
-                    }
-                    continue;
+
+        if !got_terminal && result.acceptors.is_empty() {
+            return Err("timed out waiting for response".into());
+        }
+        return Ok(result);
+    }
+
+    if let Some(result) = last_dial_failure {
+        return Ok(result);
+    }
+    if let Some(err) = last_round_error {
+        return Err(err.into());
+    }
+    Err("connect failed".into())
+}
+
+struct GatewayExchange<'a> {
+    sock: &'a UdpSocket,
+    gateway: std::net::SocketAddr,
+    outbound_key: &'a aes_gcm::Aes128Gcm,
+    inbound_cipher: aes_gcm::Aes128Gcm,
+    received_ids: Vec<u32>,
+    next_packet_id: u32,
+    streams: std::collections::BTreeMap<u32, StreamState>,
+    stream_txs: std::collections::BTreeMap<u32, Transaction>,
+    outgoing_acks: Vec<(Transaction, wire::StreamId)>,
+}
+
+impl<'a> GatewayExchange<'a> {
+    fn new(
+        sock: &'a UdpSocket,
+        gateway: std::net::SocketAddr,
+        outbound_key: &'a aes_gcm::Aes128Gcm,
+        inbound_key_bytes: &[u8; 16],
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        Ok(Self {
+            sock,
+            gateway,
+            outbound_key,
+            inbound_cipher: symmetric_key(inbound_key_bytes)?,
+            received_ids: Vec::new(),
+            next_packet_id: 1,
+            streams: std::collections::BTreeMap::new(),
+            stream_txs: std::collections::BTreeMap::new(),
+            outgoing_acks: Vec::new(),
+        })
+    }
+
+    fn recent_receipts(&self) -> Vec<u32> {
+        self.received_ids.iter().copied().rev().take(20).collect()
+    }
+
+    fn send_payload_with_receipts(
+        &mut self,
+        payload: SymmetricMessagePayload,
+        receipts: Vec<u32>,
+    ) -> Result<usize, Box<dyn std::error::Error>> {
+        let sym = SymmetricMessage {
+            packet_id: self.next_packet_id,
+            confirm_receipt: receipts,
+            payload,
+        };
+        self.next_packet_id += 1;
+        let bytes = bincode::serialize(&sym)?;
+        send_symmetric(self.sock, self.gateway, self.outbound_key, &bytes)?;
+        Ok(bytes.len())
+    }
+
+    fn send_payload(
+        &mut self,
+        payload: SymmetricMessagePayload,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let receipts = self.recent_receipts();
+        self.send_payload_with_receipts(payload, receipts)?;
+        Ok(())
+    }
+
+    fn send_connect_msg(&mut self, msg: ConnectMsg) -> Result<(), Box<dyn std::error::Error>> {
+        let bytes = bincode::serialize(&NetMessage::V1(NetMessageV1::Connect(msg)))?;
+        self.send_payload(SymmetricMessagePayload::ShortMessage { payload: bytes })
+    }
+
+    /// Decrypt and process one packet from the gateway. Returns whether the
+    /// message was terminal for the current transaction.
+    fn handle_packet(
+        &mut self,
+        packet: &[u8],
+        from_addr: std::net::SocketAddr,
+        tx: &Transaction,
+        result: &mut QueryResult,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let plain = crate::transport::decrypt_symmetric_packet(packet, &self.inbound_cipher)?;
+        let msg: SymmetricMessage = bincode::deserialize(&plain)?;
+        if let SymmetricMessagePayload::Ping { sequence } = &msg.payload {
+            self.received_ids.push(msg.packet_id);
+            let sequence = *sequence;
+            self.send_payload(SymmetricMessagePayload::Pong { sequence })?;
+            vlog!("< gateway ping seq={sequence} > pong");
+            return Ok(false);
+        }
+        self.received_ids.push(msg.packet_id);
+        let terminal = handle_payload(
+            &msg.payload,
+            &mut self.streams,
+            &mut self.stream_txs,
+            &mut self.outgoing_acks,
+            tx,
+            from_addr,
+            result,
+        );
+        for (id, stream_id) in std::mem::take(&mut self.outgoing_acks) {
+            let ack = NetMessage::V1(NetMessageV1::Get(GetMsg::ResponseStreamingAck {
+                id,
+                stream_id,
+            }));
+            let bytes = bincode::serialize(&ack)?;
+            self.send_payload(SymmetricMessagePayload::ShortMessage { payload: bytes })?;
+            vlog!("> response_streaming_ack stream={}", stream_id.0);
+        }
+        // Ack anything we receive so the gateway doesn't retransmit forever.
+        self.send_payload(SymmetricMessagePayload::NoOp)?;
+        Ok(terminal)
+    }
+}
+
+fn process_dial_events(
+    events: Vec<dial::DialEvent>,
+    exchange: &mut GatewayExchange<'_>,
+    tx: Transaction,
+    result: &mut QueryResult,
+    last_error: &mut Option<String>,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    for ev in events {
+        match ev {
+            dial::DialEvent::Connected(info) => {
+                let version_text = info
+                    .remote_version
+                    .map(|v| version_summary(&v))
+                    .unwrap_or_else(|| "?".into());
+                clog!(
+                    "< dial {} via={} peer={} peer_pubkey={} pong={} version={version_text}",
+                    term::green("connected"),
+                    info.via,
+                    info.remote_addr,
+                    hex::encode(info.remote_pubkey),
+                    info.pong
+                );
+                vlog!("< dial stats {}", info.diagnostics);
+                if let Some(observed) = info.observed_self_addr {
+                    vlog!("< dial observed_self={observed}");
                 }
+                result.dial = Some(Ok(info));
+                return Ok(true);
+            }
+            dial::DialEvent::Failed { addr, error } => {
+                clog!("< dial {} peer={addr}: {error}", term::red("failed"));
+                *last_error = Some(error);
+                let failed = ConnectMsg::ConnectFailed {
+                    id: tx,
+                    failed_acceptor_addr: addr,
+                };
+                match exchange.send_connect_msg(failed) {
+                    Ok(()) => clog!(
+                        "> connect ConnectFailed tx={} failed_acceptor_addr={addr}",
+                        tx.id
+                    ),
+                    Err(e) => vlog!("* ConnectFailed send error: {e}"),
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn run_connect_dial(
+    gw: &Gateway,
+    sock: &UdpSocket,
+    tx: Transaction,
+    joiner_secret: &StaticSecret,
+    exchange: &mut GatewayExchange<'_>,
+    timeout_secs: u64,
+    dial: DialOptions,
+) -> Result<QueryResult, Box<dyn std::error::Error>> {
+    sock.set_read_timeout(Some(Duration::from_millis(40)))?;
+    let response_deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
+    let mut result = QueryResult {
+        endpoint: Some(exchange.gateway.to_string()),
+        ..Default::default()
+    };
+    let mut dialer = dial::Dialer::new(
+        joiner_secret.clone(),
+        dial.timeout,
+        dial.interval,
+        verbose(),
+        &gw.label,
+    );
+    let mut dial_attempts_started = 0usize;
+    let mut last_error: Option<String> = None;
+    vlog!("* waiting for response ({timeout_secs}s)");
+
+    loop {
+        let now = std::time::Instant::now();
+        let events = dialer.pump(sock, now);
+        if process_dial_events(events, exchange, tx, &mut result, &mut last_error)? {
+            return Ok(result);
+        }
+        if dial_attempts_started >= dial.attempts && !dialer.has_active() {
+            result.dial = Some(Err(
+                last_error.unwrap_or_else(|| dialer.failure_message(dial.timeout))
+            ));
+            return Ok(result);
+        }
+        if now >= response_deadline && !dialer.has_active() {
+            if dial_attempts_started == 0 {
+                if result.aborted || matches!(result.connect_status, Some(s) if s != "response") {
+                    return Ok(result);
+                }
+                return Err("timed out waiting for response".into());
+            }
+            result.dial = Some(Err(
+                last_error.unwrap_or_else(|| dialer.failure_message(dial.timeout))
+            ));
+            return Ok(result);
+        }
+
+        let (packet, from) = match crate::transport::recv_raw(sock) {
+            Ok(v) => v,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => {
                 vlog!("* recv error: {e}");
                 continue;
             }
         };
-        let msg: SymmetricMessage = match bincode::deserialize(&plain) {
-            Ok(m) => m,
-            Err(e) => {
-                vlog!("* recv decode error: {e}");
+
+        if from == exchange.gateway {
+            if now >= response_deadline {
                 continue;
             }
-        };
-        received_ids.push(msg.packet_id);
-        let terminal = handle_payload(
-            &msg.payload,
-            &mut streams,
-            &mut stream_txs,
-            &mut outgoing_acks,
-            &tx,
-            from_addr,
-            &mut result,
-        );
-
-        for (id, stream_id) in outgoing_acks.drain(..) {
-            let ack_msg = NetMessage::V1(NetMessageV1::Get(GetMsg::ResponseStreamingAck {
-                id,
-                stream_id,
-            }));
-            let ack_bytes = bincode::serialize(&ack_msg)?;
-            let sym = SymmetricMessage {
-                packet_id: 1000 + received_ids.len() as u32,
-                confirm_receipt: received_ids.iter().copied().rev().take(20).collect(),
-                payload: SymmetricMessagePayload::ShortMessage { payload: ack_bytes },
+            let terminal = match exchange.handle_packet(&packet, from, &tx, &mut result) {
+                Ok(t) => t,
+                Err(e) => {
+                    vlog!("* recv packet error: {e}");
+                    continue;
+                }
             };
-            let _ = send_symmetric(&sock, gateway, &outbound_key, &bincode::serialize(&sym)?);
-            vlog!("> response_streaming_ack stream={}", stream_id.0);
-        }
-
-        // Ack anything we receive so the gateway doesn't retransmit forever.
-        let ack = SymmetricMessage {
-            packet_id: 2 + received_ids.len() as u32,
-            confirm_receipt: received_ids.iter().copied().rev().take(20).collect(),
-            payload: SymmetricMessagePayload::NoOp,
-        };
-        let ack_bytes = bincode::serialize(&ack)?;
-        let _ = send_symmetric(&sock, gateway, &outbound_key, &ack_bytes);
-
-        if terminal {
-            if dial_acceptor && !result.acceptors.is_empty() {
-                if collection_deadline.is_none() {
-                    let collect_until =
-                        (std::time::Instant::now() + CONNECT_COLLECT_WINDOW).min(deadline);
-                    collection_deadline = Some(collect_until);
+            let new_acceptors: Vec<PeerKeyLocation> = std::mem::take(&mut result.acceptors);
+            for acceptor in new_acceptors {
+                if dial_attempts_started >= dial.attempts {
                     vlog!(
-                        "* collecting additional CONNECT responses for {}ms",
-                        CONNECT_COLLECT_WINDOW.as_millis()
+                        "* ignoring extra CONNECT response: dial attempt limit {} reached",
+                        dial.attempts
                     );
+                    continue;
                 }
-            } else {
-                got_terminal = true;
-                break;
-            }
-        }
-    }
-
-    if !got_terminal && result.acceptors.is_empty() {
-        return Err("timed out waiting for response".into());
-    }
-
-    if dial_acceptor {
-        if !matches!(mode, RequestMode::Connect { .. }) {
-            return Err("--dial requires the connect command".into());
-        }
-        if let Some(secret) = joiner_secret.as_ref() {
-            if !result.acceptors.is_empty() {
-                let dial_timeout = Duration::from_secs(timeout_secs.clamp(1, 3));
-                for acceptor in &result.acceptors {
-                    clog!("> dial acceptor=({})", fmt_peer(acceptor));
-                }
-                let outcome = dial::dial_acceptors(
-                    &sock,
-                    &result.acceptors,
-                    secret,
-                    dial_timeout,
-                    verbose(),
-                    &gw.label,
-                );
-                match &outcome {
-                    Ok(info) => {
-                        let version_text = info
-                            .remote_version
-                            .map(|v| version_summary(&v))
-                            .unwrap_or_else(|| "?".into());
-                        clog!(
-                            "< dial {} via={} peer={} peer_pubkey={} pong={} version={version_text}",
-                            term::green("connected"),
-                            info.via,
-                            info.remote_addr,
-                            hex::encode(info.remote_pubkey),
-                            info.pong
-                        );
-                        vlog!("< dial stats {}", info.diagnostics);
-                        if let Some(observed) = info.observed_self_addr {
-                            vlog!("< dial observed_self={observed}");
-                        }
+                match dialer.add_acceptor(&acceptor, now) {
+                    Ok(Some(_addr)) => {
+                        dial_attempts_started += 1;
+                        clog!("> dial acceptor=({})", fmt_peer(&acceptor));
                     }
-                    Err(e) => clog!("< dial {}: {e}", term::red("failed")),
+                    Ok(None) => vlog!("* ignoring duplicate acceptor"),
+                    Err(e) => clog!("* cannot dial acceptor: {e}"),
                 }
-                result.dial = Some(outcome);
+            }
+            if terminal
+                && (result.aborted
+                    || (result.connect_status != Some("response")
+                        && dial_attempts_started == 0
+                        && !dialer.has_active()))
+            {
+                return Ok(result);
+            }
+        } else {
+            let events = dialer.handle_packet(sock, &packet, from, now);
+            if process_dial_events(events, exchange, tx, &mut result, &mut last_error)? {
+                return Ok(result);
             }
         }
     }
-    Ok(result)
 }
 
 #[derive(Default)]
@@ -894,6 +1235,10 @@ fn handle_payload(
                 if outer == 0 && inner == 0 {
                     match bincode::deserialize::<NetMessage>(payload) {
                         Ok(NetMessage::V1(NetMessageV1::Connect(connect))) => {
+                            if connect_msg_tx(&connect).id != our_tx.id {
+                                vlog!("< ignoring Connect message for stale tx");
+                                return false;
+                            }
                             return handle_connect(connect, from_addr, query);
                         }
                         Ok(_) => {}
@@ -920,40 +1265,22 @@ fn handle_payload(
                         }
                     }
                 }
-                if outer == 0 && inner == 5 {
-                    if let Ok(NetMessage::V1(NetMessageV1::Aborted(tx))) =
+                if outer == 0
+                    && inner == 5
+                    && let Ok(NetMessage::V1(NetMessageV1::Aborted(tx))) =
                         bincode::deserialize::<NetMessage>(payload)
-                    {
-                        if tx.id == our_tx.id {
-                            vlog!("< request aborted by network tx={}", tx.id);
-                            query.aborted = true;
-                            query.key = Some(tx.id.to_string());
-                            return true;
-                        }
-                        vlog!("< message Aborted tx={}", tx.id);
-                        return false;
+                {
+                    if tx.id == our_tx.id {
+                        vlog!("< request aborted by network tx={}", tx.id);
+                        query.aborted = true;
+                        query.key = Some(tx.id.to_string());
+                        return true;
                     }
+                    vlog!("< message Aborted tx={}", tx.id);
+                    return false;
                 }
-                let name = match (outer, inner) {
-                    (0, 0) => "Connect",
-                    (0, 1) => "Put",
-                    (0, 2) => "Get",
-                    (0, 3) => "Subscribe",
-                    (0, 4) => "Update",
-                    (0, 5) => "Aborted",
-                    (0, 6) => "NeighborHosting",
-                    (0, 7) => "InterestSync",
-                    (0, 8) => "ReadyState",
-                    (0, 9) => "SubscribeHint",
-                    _ => "Unknown",
-                };
-                vlog!(
-                    "< message {name} from={from_addr} ({} bytes)",
-                    payload.len()
-                );
-                if name == "Unknown" {
-                    vlog!("<   payload prefix: {}", hex_preview(payload, 32));
-                }
+                // Background ring traffic (InterestSync, NeighborHosting,
+                // etc.) is not part of this probe; ignore it quietly.
                 return false;
             }
             vlog!("< message short ({} bytes)", payload.len());
@@ -1063,6 +1390,16 @@ fn fmt_peer(p: &PeerKeyLocation) -> String {
     format!("pubkey={} addr={addr}", hex::encode(&p.pub_key.0))
 }
 
+fn connect_msg_tx(msg: &ConnectMsg) -> Transaction {
+    match msg {
+        ConnectMsg::Request { id, .. }
+        | ConnectMsg::Response { id, .. }
+        | ConnectMsg::ObservedAddress { id, .. }
+        | ConnectMsg::Rejected { id, .. }
+        | ConnectMsg::ConnectFailed { id, .. } => *id,
+    }
+}
+
 fn handle_connect(
     msg: ConnectMsg,
     from_addr: std::net::SocketAddr,
@@ -1098,7 +1435,7 @@ fn handle_connect(
                 id.id,
                 desired_location.0
             );
-            if query.acceptors.is_empty() {
+            if query.acceptors.is_empty() && query.connect_status != Some("response") {
                 query.connect_status = Some("rejected");
                 true
             } else {
@@ -1114,7 +1451,7 @@ fn handle_connect(
                 term::red("ConnectFailed"),
                 id.id
             );
-            if query.acceptors.is_empty() {
+            if query.acceptors.is_empty() && query.connect_status != Some("response") {
                 query.connect_status = Some("connect-failed");
                 true
             } else {
@@ -1325,6 +1662,32 @@ fn emit_state(bytes: &[u8]) {
             );
         }
     }
+}
+
+fn distribution_hash(mut h: u64) -> u64 {
+    h = h.wrapping_mul(0x517cc1b727220a95);
+    h ^= h >> 32;
+    h = h.wrapping_mul(0x4cf5ad432745937f);
+    h ^= h >> 28;
+    h = h.wrapping_mul(0x2f38a814cad5c4ed);
+    h ^= h >> 31;
+    h
+}
+
+fn location_from_socket_addr(addr: &std::net::SocketAddr) -> f64 {
+    use std::net::IpAddr;
+    let input = match addr.ip() {
+        IpAddr::V4(v4) => (u32::from(v4) & 0xFFFFFF00) as u64,
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                (u32::from(v4) & 0xFFFFFF00) as u64
+            } else {
+                let seg = v6.segments();
+                ((seg[0] as u64) << 32) | ((seg[1] as u64) << 16) | (seg[2] as u64)
+            }
+        }
+    };
+    distribution_hash(input) as f64 / u64::MAX as f64
 }
 
 fn location_from_bytes(bytes: &[u8]) -> f64 {
