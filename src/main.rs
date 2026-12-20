@@ -113,9 +113,11 @@ struct QueryResult {
     key: Option<String>,
     endpoint: Option<String>,
     connect_status: Option<&'static str>,
-    acceptor: Option<PeerKeyLocation>,
+    acceptors: Vec<PeerKeyLocation>,
     dial: Option<Result<dial::DialInfo, String>>,
 }
+
+const CONNECT_COLLECT_WINDOW: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Command {
@@ -658,7 +660,12 @@ fn query_gateway(
 
     // --- listen for responses ---
     vlog!("* waiting for response ({timeout_secs}s)");
-    sock.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let response_read_timeout = if dial_acceptor {
+        Duration::from_millis(100)
+    } else {
+        Duration::from_secs(5)
+    };
+    sock.set_read_timeout(Some(response_read_timeout))?;
     let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
     let mut received_ids: Vec<u32> = Vec::new();
     let mut streams: std::collections::BTreeMap<u32, StreamState> =
@@ -667,9 +674,16 @@ fn query_gateway(
         std::collections::BTreeMap::new();
     let mut outgoing_acks: Vec<(Transaction, wire::StreamId)> = Vec::new();
     let mut got_terminal = false;
+    let mut collection_deadline: Option<std::time::Instant> = None;
     let mut result = QueryResult::default();
     result.endpoint = Some(gateway.to_string());
     while std::time::Instant::now() < deadline {
+        if let Some(collect_until) = collection_deadline {
+            if std::time::Instant::now() >= collect_until {
+                got_terminal = true;
+                break;
+            }
+        }
         let (plain, from_addr) = match recv_decrypted(&sock, &inbound_sym_key_bytes) {
             Ok(v) => v,
             Err(e) => {
@@ -731,12 +745,24 @@ fn query_gateway(
         let _ = send_symmetric(&sock, gateway, &outbound_key, &ack_bytes);
 
         if terminal {
-            got_terminal = true;
-            break;
+            if dial_acceptor && !result.acceptors.is_empty() {
+                if collection_deadline.is_none() {
+                    let collect_until =
+                        (std::time::Instant::now() + CONNECT_COLLECT_WINDOW).min(deadline);
+                    collection_deadline = Some(collect_until);
+                    vlog!(
+                        "* collecting additional CONNECT responses for {}ms",
+                        CONNECT_COLLECT_WINDOW.as_millis()
+                    );
+                }
+            } else {
+                got_terminal = true;
+                break;
+            }
         }
     }
 
-    if !got_terminal {
+    if !got_terminal && result.acceptors.is_empty() {
         return Err("timed out waiting for response".into());
     }
 
@@ -744,31 +770,42 @@ fn query_gateway(
         if !matches!(mode, RequestMode::Connect { .. }) {
             return Err("--dial requires the connect command".into());
         }
-        if let (Some(acceptor), Some(secret)) = (result.acceptor.clone(), joiner_secret.as_ref()) {
-            let dial_timeout = Duration::from_secs(timeout_secs.clamp(1, 3));
-            clog!("> dial acceptor=({})", fmt_peer(&acceptor));
-            let outcome =
-                dial::dial_acceptor(&sock, &acceptor, secret, dial_timeout, verbose(), &gw.label);
-            match &outcome {
-                Ok(info) => {
-                    clog!(
-                        "< dial {} via={} peer={} peer_pubkey={} pong={}",
-                        term::green("connected"),
-                        info.via,
-                        info.remote_addr,
-                        hex::encode(info.remote_pubkey),
-                        info.pong
-                    );
-                    if let Some(observed) = info.observed_self_addr {
-                        vlog!("< dial observed_self={observed}");
-                    }
-                    if let Some(version) = info.remote_version {
-                        vlog!("< dial remote_version={}", hex::encode(version));
-                    }
+        if let Some(secret) = joiner_secret.as_ref() {
+            if !result.acceptors.is_empty() {
+                let dial_timeout = Duration::from_secs(timeout_secs.clamp(1, 3));
+                for acceptor in &result.acceptors {
+                    clog!("> dial acceptor=({})", fmt_peer(acceptor));
                 }
-                Err(e) => clog!("< dial {}: {e}", term::red("failed")),
+                let outcome = dial::dial_acceptors(
+                    &sock,
+                    &result.acceptors,
+                    secret,
+                    dial_timeout,
+                    verbose(),
+                    &gw.label,
+                );
+                match &outcome {
+                    Ok(info) => {
+                        clog!(
+                            "< dial {} via={} peer={} peer_pubkey={} pong={}",
+                            term::green("connected"),
+                            info.via,
+                            info.remote_addr,
+                            hex::encode(info.remote_pubkey),
+                            info.pong
+                        );
+                        vlog!("< dial stats {}", info.diagnostics);
+                        if let Some(observed) = info.observed_self_addr {
+                            vlog!("< dial observed_self={observed}");
+                        }
+                        if let Some(version) = info.remote_version {
+                            vlog!("< dial remote_version={}", hex::encode(version));
+                        }
+                    }
+                    Err(e) => clog!("< dial {}: {e}", term::red("failed")),
+                }
+                result.dial = Some(outcome);
             }
-            result.dial = Some(outcome);
         }
     }
     Ok(result)
@@ -1032,7 +1069,7 @@ fn handle_connect(
                 id.id
             );
             query.connect_status = Some("response");
-            query.acceptor = Some(payload.acceptor);
+            query.acceptors.push(payload.acceptor);
             true
         }
         ConnectMsg::Rejected {
@@ -1045,8 +1082,12 @@ fn handle_connect(
                 id.id,
                 desired_location.0
             );
-            query.connect_status = Some("rejected");
-            true
+            if query.acceptors.is_empty() {
+                query.connect_status = Some("rejected");
+                true
+            } else {
+                false
+            }
         }
         ConnectMsg::ConnectFailed {
             id,
@@ -1057,8 +1098,12 @@ fn handle_connect(
                 term::red("ConnectFailed"),
                 id.id
             );
-            query.connect_status = Some("connect-failed");
-            true
+            if query.acceptors.is_empty() {
+                query.connect_status = Some("connect-failed");
+                true
+            } else {
+                false
+            }
         }
         ConnectMsg::Request { id, payload } => {
             vlog!(

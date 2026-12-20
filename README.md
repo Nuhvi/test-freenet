@@ -24,8 +24,10 @@ cargo run --release -- connect [options] <contract-id-base58|location>
 With no contract id, a random one is queried. `connect` takes a contract id
 (location derived from it), an explicit location in `[0, 1]` like `0.433`, or
 omits it for a random location; returned CONNECT messages are printed to stderr.
-With `--dial`, the client also attempts the UDP transport handshake to the
-acceptor using the same socket and prints the result.
+With `--dial`, the client collects any extra `Response`s briefly, attempts the
+UDP transport handshake concurrently against the returned acceptor(s), and
+prints the result. Failures report per-acceptor counters
+(`sent`/`recv`/`intros`/`acks`/`confirms`).
 
 By default all known public gateways are queried. A one-line summary per
 gateway is printed to stderr (`status`, reported `hops`, bytes, digest), and the
