@@ -136,6 +136,63 @@ pub fn write_response(stream: &mut UnixStream, response: &ApiResponse) -> Result
     Ok(())
 }
 
+fn discover_socket() -> Result<PathBuf, BoxError> {
+    let mut candidates = Vec::new();
+    let default = PathBuf::from(".freenet-node/node.sock");
+    if default.exists() {
+        candidates.push(default.clone());
+    }
+    let cwd_socket = PathBuf::from("node.sock");
+    if cwd_socket.exists() {
+        candidates.push(cwd_socket);
+    }
+    if let Ok(entries) = fs::read_dir(".") {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|ty| ty.is_dir()) {
+                let candidate = entry.path().join("node.sock");
+                if candidate.exists() {
+                    candidates.push(candidate);
+                }
+            }
+        }
+    }
+    candidates.sort();
+    candidates.dedup();
+    match candidates.len() {
+        0 => Ok(default),
+        1 => Ok(candidates.remove(0)),
+        _ => {
+            let list = candidates
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(format!(
+                "multiple node sockets found ({list}); pass --data-dir DIR or --socket PATH"
+            )
+            .into())
+        }
+    }
+}
+
+fn resolve_socket(
+    explicit_socket: Option<PathBuf>,
+    data_dir: Option<&Path>,
+) -> Result<PathBuf, BoxError> {
+    if let Some(socket) = explicit_socket {
+        return Ok(socket);
+    }
+    if let Some(data_dir) = data_dir {
+        return Ok(data_dir.join("node.sock"));
+    }
+    if let Ok(socket) = std::env::var("FREENET_NODE_SOCKET")
+        && !socket.is_empty()
+    {
+        return Ok(PathBuf::from(socket));
+    }
+    discover_socket()
+}
+
 fn request_node(
     socket: &Path,
     request: &ApiRequest,
@@ -162,18 +219,28 @@ fn request_node(
 }
 
 pub fn run_get_client(args: Vec<String>) -> Result<(), BoxError> {
-    let mut socket = PathBuf::from(".freenet-node/node.sock");
+    let mut socket: Option<PathBuf> = None;
+    let mut data_dir: Option<PathBuf> = None;
     let mut contract = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => {
-                println!("Usage: test-freenet node get [--socket PATH] <contract-id-base58>");
-                println!("  --socket PATH  Local node socket (default: .freenet-node/node.sock)");
+                println!(
+                    "Usage: test-freenet node get [--socket PATH | --data-dir DIR] <contract-id-base58>"
+                );
+                println!("  --data-dir DIR  Use DIR/node.sock");
+                println!("  --socket PATH   Explicit socket override");
+                println!(
+                    "  Without either, discovers .freenet-node/node.sock or the only */node.sock"
+                );
                 return Ok(());
             }
             "--socket" => {
-                socket = args.next().ok_or("--socket requires a path")?.into();
+                socket = Some(args.next().ok_or("--socket requires a path")?.into());
+            }
+            "--data-dir" => {
+                data_dir = Some(args.next().ok_or("--data-dir requires a path")?.into());
             }
             other if other.starts_with('-') => {
                 return Err(format!("unknown node get option: {other}").into());
@@ -186,6 +253,7 @@ pub fn run_get_client(args: Vec<String>) -> Result<(), BoxError> {
         }
     }
     let contract = contract.ok_or("node get requires a contract id")?;
+    let socket = resolve_socket(socket, data_dir.as_deref())?;
     let request = ApiRequest {
         op: "get".into(),
         contract,
@@ -225,24 +293,32 @@ pub fn run_get_client(args: Vec<String>) -> Result<(), BoxError> {
 }
 
 pub fn run_debug_client(op: &str, args: Vec<String>) -> Result<(), BoxError> {
-    let mut socket = PathBuf::from(".freenet-node/node.sock");
+    let mut socket: Option<PathBuf> = None;
+    let mut data_dir: Option<PathBuf> = None;
     let mut limit = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => {
                 println!(
-                    "Usage: test-freenet node {op} [--socket PATH]{}",
+                    "Usage: test-freenet node {op} [--socket PATH | --data-dir DIR]{}",
                     if op == "events" { " [--limit N]" } else { "" }
                 );
-                println!("  --socket PATH  Local node socket (default: .freenet-node/node.sock)");
+                println!("  --data-dir DIR  Use DIR/node.sock");
+                println!("  --socket PATH   Explicit socket override");
+                println!(
+                    "  Without either, discovers .freenet-node/node.sock or the only */node.sock"
+                );
                 if op == "events" {
-                    println!("  --limit N      Max recent events to return (default: 50)");
+                    println!("  --limit N       Max recent events to return (default: 50)");
                 }
                 return Ok(());
             }
             "--socket" => {
-                socket = args.next().ok_or("--socket requires a path")?.into();
+                socket = Some(args.next().ok_or("--socket requires a path")?.into());
+            }
+            "--data-dir" => {
+                data_dir = Some(args.next().ok_or("--data-dir requires a path")?.into());
             }
             "--limit" if op == "events" => {
                 let value = args.next().ok_or("--limit requires a number")?;
@@ -255,6 +331,7 @@ pub fn run_debug_client(op: &str, args: Vec<String>) -> Result<(), BoxError> {
             other => return Err(format!("unknown node {op} option: {other}").into()),
         }
     }
+    let socket = resolve_socket(socket, data_dir.as_deref())?;
     let request = ApiRequest {
         op: op.to_owned(),
         contract: String::new(),

@@ -71,8 +71,14 @@ a periodic status line while alive.
 In another terminal, make a GET through the running node's Unix socket:
 
 ```bash
-cargo run --release -- node get --socket ./node-live/node.sock <contract-id-base58>
+cargo run --release -- node get <contract-id-base58>
 ```
+
+The client auto-selects `.freenet-node/node.sock` or the only `*/node.sock` under
+the current directory. Use `--data-dir ./node-live` to select that node's socket
+explicitly, `--socket PATH` for a direct override, or set
+`FREENET_NODE_SOCKET`. If several candidate sockets exist, the client lists
+them and asks for `--data-dir`/`--socket`.
 
 The node picks the connected peer closest to the contract's ring location and
 returns the state to the client process. Binary state is printed as hex; UTF-8
@@ -84,28 +90,38 @@ The running node can be inspected through the same Unix socket; all query
 commands print JSON:
 
 ```bash
-cargo run --release -- node status      --socket ./node-live/node.sock
-cargo run --release -- node connections --socket ./node-live/node.sock
-cargo run --release -- node ring        --socket ./node-live/node.sock
-cargo run --release -- node peers       --socket ./node-live/node.sock
-cargo run --release -- node events --limit 30 --socket ./node-live/node.sock
+cargo run --release -- node status
+cargo run --release -- node connections
+cargo run --release -- node ring
+cargo run --release -- node peers
+cargo run --release -- node events --limit 30
 ```
 
-- `status`: identity, observed address/location, join state, counts, uptime.
+Socket selection uses the same auto-discovery; add `--data-dir ./node-live` or
+`--socket PATH` if needed.
+
+- `status`: identity, observed address/location, ring state
+  (`isolated`/`gateway_only`/`joined`), joined-once history, counts, uptime.
 - `connections`: established links (direction, gateway/ring roles, versions,
-  packet counts, rx ages) and pending outbound/inbound/verifying handshakes.
-- `ring`: connected ring peers sorted by location, shortest and directional
-  distances from this node, nearest clockwise/counter-clockwise neighbors.
+  packet/ping/pong counters, last payload and NetMessage kinds, rx ages) and
+  pending outbound/inbound/verifying handshakes.
+- `ring`: state and acceptor/gateway counts; connected peers sorted by location
+  with shortest/directional distances and nearest clockwise/counter-clockwise
+  neighbors.
 - `peers`: persisted peer book, bootstrap flag, connection/retry state.
-- `events`: recent in-memory connection/join/GET transitions since startup.
+- `events`: recent in-memory transitions since startup, including timeout
+  diagnostics (last payload, counters, silence age).
 
 The node persists its identity (`identity.key`) and peer book (`peers.json`),
-accepts incoming transport handshakes, keeps ring connections alive with
-Ping/Pong, and retries bootstrap gateways. Learned non-gateway peers are
-dropped after three failed reconnects. It rejects incoming CONNECT requests,
-does not store or host contracts, and ignores background DHT maintenance
-messages. Incoming GET requests are forwarded when possible. Treat this as an
-experimental wire-level node, not a full storage/ring participant.
+accepts incoming transport handshakes (including simultaneous dials), accepts a
+bounded number of incoming CONNECT requests and dials joiners back for hole
+punching, and keeps ring connections alive with Ping/Pong. Once it has a direct
+acceptor neighbor, further CONNECT requests and GET routing prefer that peer;
+the gateway is used as bootstrap/fallback. Learned non-gateway peers are dropped
+after eight failed reconnects. It still does not store or host contracts and
+ignores background DHT maintenance messages. Incoming GET requests are
+forwarded when possible. Treat this as an experimental wire-level node, not a
+full storage/ring participant.
 
 ## Notes
 
