@@ -1,0 +1,115 @@
+//! Protocol-version encoding/parsing (mirrors freenet-core
+//! `transport/connection_handler/version_cmp.rs`).
+
+use std::fmt;
+
+// Protocol version 0.2.178, min compatible 0.2.157, format 1
+pub const PROTOC_VERSION: [u8; 8] = [0xFF, 0, 2, 0, 178, 0, 157, 1];
+
+const NEW_FORMAT_MARKER: u8 = 0xFF;
+const FORMAT_CROSS_SERIES: u8 = 2;
+const CROSS_FLAG: u16 = 0x8000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VersionInfo {
+    pub version: (u8, u8, u16),
+    pub min_compatible: Option<(u8, u8, u16)>,
+}
+
+impl fmt::Display for VersionInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (major, minor, patch) = self.version;
+        write!(f, "{major}.{minor}.{patch}")
+    }
+}
+
+/// Parse the 8-byte protocol version field used in transport intros and
+/// `AckConnectionV2` (mirrors freenet-core `version_cmp::parse_version_bytes`).
+pub fn parse_version(bytes: &[u8; 8]) -> VersionInfo {
+    if bytes[0] == NEW_FORMAT_MARKER && bytes[7] != 0 {
+        let major = bytes[1];
+        let minor = bytes[2];
+        let patch = u16::from_be_bytes([bytes[3], bytes[4]]);
+        let min_patch = u16::from_be_bytes([bytes[5], bytes[6]]);
+        if bytes[7] == FORMAT_CROSS_SERIES && min_patch & CROSS_FLAG != 0 {
+            let major_back = ((min_patch >> 14) & 1) as u8;
+            let floor = (
+                major.saturating_sub(major_back),
+                ((min_patch >> 8) & 0x3F) as u8,
+                min_patch & 0xFF,
+            );
+            return VersionInfo {
+                version: (major, minor, patch),
+                min_compatible: Some(floor),
+            };
+        }
+        VersionInfo {
+            version: (major, minor, patch),
+            min_compatible: Some((major, minor, min_patch)),
+        }
+    } else {
+        // Legacy format: [major, minor, patch_u8, flags(4), reserved=0]
+        VersionInfo {
+            version: (bytes[0], bytes[1], bytes[2] as u16),
+            min_compatible: None,
+        }
+    }
+}
+
+pub fn version_summary(bytes: &[u8; 8]) -> String {
+    let info = parse_version(bytes);
+    match info.min_compatible {
+        Some((major, minor, patch)) => {
+            format!("{} (min {major}.{minor}.{patch})", info)
+        }
+        None => info.to_string(),
+    }
+}
+
+/// Bidirectional compatibility check against our advertised version/floor.
+pub fn check_compatible(remote_bytes: &[u8; 8]) -> Result<VersionInfo, String> {
+    let local = parse_version(&PROTOC_VERSION);
+    let remote = parse_version(remote_bytes);
+
+    if let Some(local_min) = local.min_compatible
+        && remote.version < local_min
+    {
+        return Err(format!(
+            "remote {} too old for our min_compatible {}.{}.{}",
+            remote, local_min.0, local_min.1, local_min.2
+        ));
+    }
+    if let Some(remote_min) = remote.min_compatible
+        && local.version < remote_min
+    {
+        return Err(format!(
+            "our {} too old for remote's min_compatible {}.{}.{}",
+            local, remote_min.0, remote_min.1, remote_min.2
+        ));
+    }
+    Ok(remote)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_new_and_old_versions() {
+        let info = parse_version(&PROTOC_VERSION);
+        assert_eq!(info.version, (0, 2, 178));
+        assert_eq!(info.min_compatible, Some((0, 2, 157)));
+
+        let old = [0xFF, 0, 2, 0, 146, 0, 122, 1];
+        let info = parse_version(&old);
+        assert_eq!(info.version, (0, 2, 146));
+        assert_eq!(info.min_compatible, Some((0, 2, 122)));
+        assert!(check_compatible(&old).is_err());
+
+        let legacy = [0, 2, 100, 0, 0, 0, 0, 0];
+        let info = parse_version(&legacy);
+        assert_eq!(info.version, (0, 2, 100));
+        assert_eq!(info.min_compatible, None);
+        assert!(check_compatible(&legacy).is_err());
+    }
+}

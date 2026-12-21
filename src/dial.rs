@@ -10,14 +10,14 @@ use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 use x25519_dalek::{PublicKey, StaticSecret};
 
+use crate::operations::connect::wire::{PeerAddr, PeerKeyLocation};
+use crate::transport::symmetric_message::{
+    OutboundConnection, OutboundConnectionV2, SymmetricMessage, SymmetricMessagePayload,
+};
 use crate::transport::{
     PACKET_TYPE_INTRO, PACKET_TYPE_SYMMETRIC, PROTOC_VERSION, build_intro, check_compatible,
     decrypt_intro, decrypt_symmetric_packet, getrandom, send_symmetric, symmetric_key,
     version_summary,
-};
-use crate::wire::{
-    OutboundConnection, OutboundConnectionV2, PeerAddr, PeerKeyLocation, SymmetricMessage,
-    SymmetricMessagePayload,
 };
 
 #[derive(Clone, Copy, Default)]
