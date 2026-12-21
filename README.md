@@ -53,6 +53,37 @@ protocol-version compatibility check as freenet-core.
 Output is curl-like: valid UTF-8 is printed as-is, binary state as a hexdump
 preview, and `--raw` writes the exact bytes.
 
+## Experimental node slice
+
+```bash
+cargo run --release -- node --listen 127.0.0.1:40100 --data-dir ./node-b
+# copy the printed pubkey, then in another terminal:
+cargo run --release -- node --listen 127.0.0.1:40101 --data-dir ./node-a \
+  --seed 127.0.0.1:40100,<node-b-pubkey-hex>
+```
+
+Use `--listen 0.0.0.0:0` (the default) when dialing public peers. A loopback
+listener cannot reach non-loopback seeds. The first live check is:
+
+```bash
+cargo run --release -- node --data-dir ./node-live \
+  --seed 5.9.111.215:31337,25836988b1d2449f7971a3c553dc896619a170d9c6ad46e75c2443778d70585a
+```
+
+Look for `handshake ack`, `connected ... verified=true`, and `saved peer` in
+the output, then inspect `./node-live/peers.json`. Stop the node and start it
+again without `--seed`; it reloads the gateway from the peer book and redials
+it. This verifies the transport handshake only; the node does not yet send a
+CONNECT join or participate in the ring, so gateways may eventually drop it.
+
+This first slice only exercises the transport/peer layer. It persists a node
+identity and a peer book (`identity.key`, `peers.json`), accepts and initiates
+the UDP handshake, confirms liveness with Ping/Pong, and redials saved peers
+after a restart. Inbound peers cannot yet be saved by public key because the
+transport handshake does not carry the peer's static key. There is no ring,
+routing, storage, or DHT behavior yet, and a running node must be restarted
+cold for code changes.
+
 ## Notes
 
 - GET is read-only; `connect` is only a diagnostic probe. `--dial` completes

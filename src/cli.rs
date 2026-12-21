@@ -41,6 +41,7 @@ fn print_help() {
     println!(
         "  test-freenet connect [options] [<contract-id-base58|location|self>] # CONNECT probe"
     );
+    println!("  test-freenet node [options]                                  # minimal node slice");
     println!();
     println!(
         "Fetches a contract's state from Freenet gateways over UDP (no websocket),\n\
