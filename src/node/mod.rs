@@ -14,6 +14,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use serde_json::{Value, json};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::cli::bs58_decode;
@@ -58,6 +59,7 @@ struct Outbound {
     remote_pubkey: [u8; 32],
     local_in_key: [u8; 16],
     intro: Vec<u8>,
+    started_at: Instant,
     next_send: Instant,
     deadline: Instant,
 }
@@ -65,12 +67,15 @@ struct Outbound {
 struct Inbound {
     remote_in_key: [u8; 16],
     local_in_key: [u8; 16],
+    remote_version: Option<[u8; 8]>,
+    started_at: Instant,
     deadline: Instant,
 }
 
 struct Verify {
     conn: Connection,
     confirmation: Vec<u8>,
+    started_at: Instant,
     next_send: Instant,
     deadline: Instant,
 }
@@ -79,6 +84,10 @@ struct Connection {
     local_in_key: [u8; 16],
     remote_in_key: [u8; 16],
     remote_pubkey: Option<[u8; 32]>,
+    remote_version: Option<[u8; 8]>,
+    inbound: bool,
+    connected_at: Instant,
+    packets_rx: u64,
     next_packet_id: u32,
     received: VecDeque<u32>,
     last_rx: Instant,
@@ -86,16 +95,23 @@ struct Connection {
 }
 
 impl Connection {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         local_in_key: [u8; 16],
         remote_in_key: [u8; 16],
         remote_pubkey: Option<[u8; 32]>,
+        remote_version: Option<[u8; 8]>,
+        inbound: bool,
         now: Instant,
     ) -> Self {
         Self {
             local_in_key,
             remote_in_key,
             remote_pubkey,
+            remote_version,
+            inbound,
+            connected_at: now,
+            packets_rx: 0,
             next_packet_id: 1,
             received: VecDeque::new(),
             last_rx: now,
@@ -143,6 +159,7 @@ impl Connection {
 
     fn note_received(&mut self, packet_id: u32, now: Instant) {
         self.last_rx = now;
+        self.packets_rx = self.packets_rx.saturating_add(1);
         if !self.received.contains(&packet_id) {
             self.received.push_back(packet_id);
             while self.received.len() > 20 {
@@ -192,6 +209,7 @@ struct RelayStream {
 #[derive(Default)]
 struct JoinState {
     tx: Option<Transaction>,
+    desired: Option<f64>,
     deadline: Option<Instant>,
     acceptors: HashMap<SocketAddr, [u8; 32]>,
     attempts: u32,
@@ -199,12 +217,26 @@ struct JoinState {
     joined: bool,
 }
 
+struct EventRecord {
+    seq: u64,
+    uptime_ms: u64,
+    kind: &'static str,
+    message: String,
+}
+
+const MAX_EVENTS: usize = 300;
+
 struct Node {
     socket: UdpSocket,
+    local_addr: SocketAddr,
+    data_dir: PathBuf,
+    started: Instant,
     secret: StaticSecret,
     public: [u8; 32],
     book: PeerBook,
     api: ApiListener,
+    events: VecDeque<EventRecord>,
+    next_event_seq: u64,
     gateway_addrs: HashSet<SocketAddr>,
     expected_pubkeys: HashMap<SocketAddr, [u8; 32]>,
     own_addr: Option<SocketAddr>,
@@ -240,6 +272,8 @@ fn print_help() {
     println!("Usage:");
     println!("  test-freenet node [--listen ADDR] [--data-dir DIR] [--seed ADDR,PUBKEYHEX]...");
     println!("  test-freenet node get [--socket PATH] <contract-id-base58>");
+    println!("  test-freenet node status|connections|ring|peers [--socket PATH]");
+    println!("  test-freenet node events [--socket PATH] [--limit N]");
     println!();
     println!("Runs the experimental UDP node: persists identity/peers, boots through a");
     println!("gateway, sends CONNECT to join the ring, dials acceptors, maintains direct");
@@ -249,6 +283,13 @@ fn print_help() {
     println!("  --data-dir DIR   Persistent node directory (default: .freenet-node)");
     println!("  --seed A,K       Add a bootstrap gateway address and public key; repeatable");
     println!("  --socket PATH    Local API socket (default: <data-dir>/node.sock)");
+    println!();
+    println!("Query commands print JSON snapshots from the running node:");
+    println!("  status           Node, observed address, ring/join and connection summary");
+    println!("  connections      Established links plus pending handshakes");
+    println!("  ring             Connected ring peers sorted by location and distances");
+    println!("  peers            Persistent peer book and retry state");
+    println!("  events           Recent node events (newest last)");
     println!();
     println!("For `node get`:");
     println!("  --socket PATH    Local API socket (default: .freenet-node/node.sock)");
@@ -301,8 +342,14 @@ fn parse_options(args: Vec<String>) -> Result<Option<Options>, BoxError> {
 }
 
 pub fn run(args: Vec<String>) -> Result<(), BoxError> {
-    if args.first().map(String::as_str) == Some("get") {
-        return api::run_get_client(args[1..].to_vec());
+    if let Some(first) = args.first() {
+        match first.as_str() {
+            "get" => return api::run_get_client(args[1..].to_vec()),
+            "status" | "connections" | "ring" | "peers" | "events" => {
+                return api::run_debug_client(first, args[1..].to_vec());
+            }
+            _ => {}
+        }
     }
     let Some(options) = parse_options(args)? else {
         return Ok(());
@@ -382,10 +429,15 @@ impl Node {
 
         Ok(Self {
             socket,
+            local_addr,
+            data_dir: data_dir.to_path_buf(),
+            started: now,
             secret: identity.secret,
             public,
             book,
             api,
+            events: VecDeque::new(),
+            next_event_seq: 1,
             gateway_addrs,
             expected_pubkeys,
             own_addr: None,
@@ -403,7 +455,28 @@ impl Node {
         })
     }
 
+    fn record_event(&mut self, kind: &'static str, message: impl Into<String>) {
+        let event = EventRecord {
+            seq: self.next_event_seq,
+            uptime_ms: self.started.elapsed().as_millis() as u64,
+            kind,
+            message: message.into(),
+        };
+        self.next_event_seq = self.next_event_seq.saturating_add(1);
+        self.events.push_back(event);
+        while self.events.len() > MAX_EVENTS {
+            self.events.pop_front();
+        }
+    }
+
     fn run(&mut self) -> Result<(), BoxError> {
+        let msg = format!(
+            "node started listen={} api={} peers={}",
+            self.local_addr,
+            self.api.path.display(),
+            self.book.records().len()
+        );
+        self.record_event("startup", msg);
         loop {
             let now = Instant::now();
             self.poll(now)?;
@@ -500,12 +573,21 @@ impl Node {
             Inbound {
                 remote_in_key,
                 local_in_key,
+                remote_version: Some(version),
+                started_at: now,
                 deadline: now + HANDSHAKE_TIMEOUT,
             },
         );
         eprintln!(
             "node: accepted intro from={from} version={}",
             version_summary(&version)
+        );
+        self.record_event(
+            "inbound_intro",
+            format!(
+                "accepted intro from={from} version={}",
+                version_summary(&version)
+            ),
         );
         Ok(())
     }
@@ -546,10 +628,10 @@ impl Node {
             return Ok(());
         };
         let msg: SymmetricMessage = bincode::deserialize(&plain)?;
-        let (remote_in_key, observed_self) = match msg.payload {
+        let (remote_in_key, observed_self, remote_version) = match msg.payload {
             SymmetricMessagePayload::AckConnection {
                 result: Ok(OutboundConnection { key, remote_addr }),
-            } => (key, Some(remote_addr)),
+            } => (key, Some(remote_addr), None),
             SymmetricMessagePayload::AckConnection {
                 result: Err(reason),
             } => {
@@ -572,7 +654,7 @@ impl Node {
                     self.peer_failed(from, remote_pubkey, now);
                     return Ok(());
                 }
-                (key, Some(remote_addr))
+                (key, Some(remote_addr), Some(protoc_version))
             }
             _ => return Ok(()),
         };
@@ -580,7 +662,14 @@ impl Node {
             self.observe_self(observed);
         }
 
-        let mut conn = Connection::new(local_in_key, remote_in_key, Some(remote_pubkey), now);
+        let mut conn = Connection::new(
+            local_in_key,
+            remote_in_key,
+            Some(remote_pubkey),
+            remote_version,
+            false,
+            now,
+        );
         let confirmation = confirmation_bytes(local_in_key, from)?;
         send_symmetric(
             &self.socket,
@@ -595,6 +684,7 @@ impl Node {
             Verify {
                 conn,
                 confirmation,
+                started_at: now,
                 next_send: now + INTRO_INTERVAL,
                 deadline: now + HANDSHAKE_TIMEOUT,
             },
@@ -655,9 +745,9 @@ impl Node {
         from: SocketAddr,
         now: Instant,
     ) -> Result<(), BoxError> {
-        let (local_in_key, remote_in_key) = {
+        let (local_in_key, remote_in_key, remote_version) = {
             let st = &self.inbound[&from];
-            (st.local_in_key, st.remote_in_key)
+            (st.local_in_key, st.remote_in_key, st.remote_version)
         };
         let key = symmetric_key(&local_in_key)?;
         let Ok(plain) = decrypt_symmetric_packet(packet, &key) else {
@@ -672,7 +762,14 @@ impl Node {
             return Ok(());
         }
         let remote_pubkey = self.expected_pubkeys.get(&from).copied();
-        let mut conn = Connection::new(local_in_key, remote_in_key, remote_pubkey, now);
+        let mut conn = Connection::new(
+            local_in_key,
+            remote_in_key,
+            remote_pubkey,
+            remote_version,
+            true,
+            now,
+        );
         conn.note_received(msg.packet_id, now);
         conn.ping(&self.socket, from, 1);
         self.inbound.remove(&from);
@@ -680,6 +777,11 @@ impl Node {
         eprintln!("node: connected peer={from} inbound=true");
         if let Some(pubkey) = remote_pubkey {
             self.peer_connected(from, pubkey, now);
+        } else {
+            self.record_event(
+                "connected",
+                format!("inbound connection peer={from} (key unknown)"),
+            );
         }
         Ok(())
     }
@@ -829,6 +931,13 @@ impl Node {
                     "node: CONNECT Rejected tx={} from={from} desired={}",
                     id.id, desired_location.0
                 );
+                self.record_event(
+                    "join_rejected",
+                    format!(
+                        "CONNECT Rejected tx={} from={from} desired={}",
+                        id.id, desired_location.0
+                    ),
+                );
                 if self.join.tx == Some(id) {
                     self.join.tx = None;
                     self.join.deadline = None;
@@ -891,6 +1000,14 @@ impl Node {
             tx.id,
             hex::encode(pubkey),
             location_from_socket_addr(&addr)
+        );
+        self.record_event(
+            "join_response",
+            format!(
+                "CONNECT Response tx={} acceptor={addr} location={:.6}",
+                tx.id,
+                location_from_socket_addr(&addr)
+            ),
         );
         self.join.acceptors.insert(addr, pubkey);
         self.expected_pubkeys.insert(addr, pubkey);
@@ -1132,6 +1249,10 @@ impl Node {
         request: ApiRequest,
         now: Instant,
     ) -> Result<(), BoxError> {
+        if let Some(snapshot) = self.debug_snapshot(&request.op, request.limit, now) {
+            let _ = api::write_response(&mut stream, &ApiResponse::data(snapshot));
+            return Ok(());
+        }
         if request.op != "get" {
             let _ = api::write_response(
                 &mut stream,
@@ -1175,6 +1296,13 @@ impl Node {
             "node: API GET tx={} contract={} target_location={target:.6} via={peer} bytes={encoded_len}",
             tx.id, request.contract
         );
+        self.record_event(
+            "get_request",
+            format!(
+                "API GET tx={} target_location={target:.6} via={peer}",
+                tx.id
+            ),
+        );
         self.local_gets.insert(
             tx,
             LocalGet {
@@ -1188,6 +1316,283 @@ impl Node {
             },
         );
         Ok(())
+    }
+
+    fn debug_snapshot(&self, op: &str, limit: Option<usize>, now: Instant) -> Option<Value> {
+        match op {
+            "status" => Some(self.status_snapshot(now)),
+            "connections" => Some(self.connections_snapshot(now)),
+            "ring" => Some(self.ring_snapshot(now)),
+            "peers" => Some(self.peers_snapshot(now)),
+            "events" => Some(self.events_snapshot(limit.unwrap_or(50))),
+            _ => None,
+        }
+    }
+
+    fn join_snapshot(&self, now: Instant) -> Value {
+        let mut acceptors: Vec<_> = self
+            .join
+            .acceptors
+            .iter()
+            .map(|(addr, key)| {
+                json!({
+                    "addr": addr,
+                    "pubkey": hex::encode(key),
+                    "location": location_from_socket_addr(addr),
+                    "connected": self.connected.contains_key(addr),
+                })
+            })
+            .collect();
+        acceptors.sort_by_key(|v| v["addr"].as_str().unwrap_or("").to_owned());
+        json!({
+            "joined": self.join.joined,
+            "tx": self.join.tx.map(|tx| tx.id.to_string()),
+            "desired_location": self.join.desired,
+            "attempts": self.join.attempts,
+            "acceptors": acceptors,
+            "deadline_in_ms": self.join.deadline.map(|t| remaining_ms(now, t)),
+            "next_attempt_in_ms": self.join.next_attempt.map(|t| remaining_ms(now, t)),
+        })
+    }
+
+    fn status_snapshot(&self, now: Instant) -> Value {
+        json!({
+            "node": {
+                "pubkey": hex::encode(self.public),
+                "listen": self.local_addr,
+                "data_dir": self.data_dir.display().to_string(),
+                "api_socket": self.api.path.display().to_string(),
+                "uptime_ms": self.started.elapsed().as_millis() as u64,
+            },
+            "observed": {
+                "addr": self.own_addr,
+                "location": self.own_location,
+            },
+            "ring": {
+                "joined": self.join.joined,
+                "peer_count": self.ring_peer_count(),
+                "target_peer_count": TARGET_RING_PEERS,
+                "gateway_count": self.gateway_addrs.len(),
+            },
+            "connections": {
+                "established": self.connected.len(),
+                "ring_peers": self.ring_peer_count(),
+                "outbound_handshakes": self.outbound.len(),
+                "inbound_handshakes": self.inbound.len(),
+                "verifying_handshakes": self.verifying.len(),
+            },
+            "join": self.join_snapshot(now),
+            "gets": {
+                "pending_local": self.local_gets.len(),
+                "forwarded": self.forwarded_gets.len(),
+                "relay_streams": self.relay_streams.len(),
+            },
+            "events_buffered": self.events.len(),
+            "last_event_seq": self.next_event_seq.saturating_sub(1),
+        })
+    }
+
+    fn connections_snapshot(&self, now: Instant) -> Value {
+        let mut conns: Vec<_> = self.connected.iter().collect();
+        conns.sort_by(|a, b| {
+            location_from_socket_addr(a.0).total_cmp(&location_from_socket_addr(b.0))
+        });
+        let established: Vec<Value> = conns
+            .into_iter()
+            .map(|(addr, conn)| {
+                json!({
+                    "addr": addr,
+                    "location": location_from_socket_addr(addr),
+                    "pubkey": conn.remote_pubkey.map(hex::encode),
+                    "ring_peer": conn.remote_pubkey.is_some(),
+                    "gateway": self.gateway_addrs.contains(addr),
+                    "link": if conn.inbound { "inbound" } else { "outbound" },
+                    "remote_version": conn.remote_version.map(|v| version_summary(&v)),
+                    "connected_age_ms": elapsed_ms(now, conn.connected_at),
+                    "last_rx_age_ms": elapsed_ms(now, conn.last_rx),
+                    "next_ping_in_ms": remaining_ms(now, conn.next_ping),
+                    "packets_rx": conn.packets_rx,
+                    "next_packet_id": conn.next_packet_id,
+                })
+            })
+            .collect();
+        let mut outbound: Vec<_> = self.outbound.iter().collect();
+        outbound.sort_by_key(|(addr, _)| addr.to_string());
+        let outbound: Vec<Value> = outbound
+            .into_iter()
+            .map(|(addr, st)| {
+                json!({
+                    "addr": addr,
+                    "pubkey": hex::encode(st.remote_pubkey),
+                    "location": location_from_socket_addr(addr),
+                    "gateway": self.gateway_addrs.contains(addr),
+                    "age_ms": elapsed_ms(now, st.started_at),
+                    "deadline_in_ms": remaining_ms(now, st.deadline),
+                })
+            })
+            .collect();
+        let mut inbound: Vec<_> = self.inbound.iter().collect();
+        inbound.sort_by_key(|(addr, _)| addr.to_string());
+        let inbound: Vec<Value> = inbound
+            .into_iter()
+            .map(|(addr, st)| {
+                json!({
+                    "addr": addr,
+                    "location": location_from_socket_addr(addr),
+                    "remote_version": st.remote_version.map(|v| version_summary(&v)),
+                    "age_ms": elapsed_ms(now, st.started_at),
+                    "deadline_in_ms": remaining_ms(now, st.deadline),
+                })
+            })
+            .collect();
+        let mut verifying: Vec<_> = self.verifying.iter().collect();
+        verifying.sort_by_key(|(addr, _)| addr.to_string());
+        let verifying: Vec<Value> = verifying
+            .into_iter()
+            .map(|(addr, st)| {
+                json!({
+                    "addr": addr,
+                    "pubkey": st.conn.remote_pubkey.map(hex::encode),
+                    "location": location_from_socket_addr(addr),
+                    "gateway": self.gateway_addrs.contains(addr),
+                    "age_ms": elapsed_ms(now, st.started_at),
+                    "deadline_in_ms": remaining_ms(now, st.deadline),
+                    "packets_rx": st.conn.packets_rx,
+                })
+            })
+            .collect();
+        json!({
+            "established": established,
+            "handshakes": {
+                "outbound": outbound,
+                "inbound": inbound,
+                "verifying": verifying,
+            }
+        })
+    }
+
+    fn ring_snapshot(&self, now: Instant) -> Value {
+        let own = self.own_location;
+        let mut peers: Vec<_> = self
+            .connected
+            .iter()
+            .filter(|(_, conn)| conn.remote_pubkey.is_some())
+            .collect();
+        peers.sort_by(|a, b| {
+            location_from_socket_addr(a.0).total_cmp(&location_from_socket_addr(b.0))
+        });
+        let mut nearest_cw: Option<(f64, SocketAddr, f64)> = None;
+        let mut nearest_ccw: Option<(f64, SocketAddr, f64)> = None;
+        let peer_rows: Vec<Value> = peers
+            .into_iter()
+            .map(|(addr, conn)| {
+                let loc = location_from_socket_addr(addr);
+                let cw = own.map(|o| (loc - o).rem_euclid(1.0));
+                let ccw = own.map(|o| (o - loc).rem_euclid(1.0));
+                let distance = own.map(|o| {
+                    let delta = (loc - o).abs();
+                    delta.min(1.0 - delta)
+                });
+                let clock_direction = cw.map(|cw| {
+                    if cw <= 0.5 {
+                        "clockwise"
+                    } else {
+                        "counter-clockwise"
+                    }
+                });
+                if let (Some(cw), Some(ccw), Some(distance)) = (cw, ccw, distance) {
+                    if nearest_cw.as_ref().is_none_or(|best| cw < best.0) {
+                        nearest_cw = Some((cw, *addr, distance));
+                    }
+                    if nearest_ccw.as_ref().is_none_or(|best| ccw < best.0) {
+                        nearest_ccw = Some((ccw, *addr, distance));
+                    }
+                }
+                json!({
+                    "addr": addr,
+                    "pubkey": conn.remote_pubkey.map(hex::encode),
+                    "location": loc,
+                    "gateway": self.gateway_addrs.contains(addr),
+                    "link": if conn.inbound { "inbound" } else { "outbound" },
+                    "shortest_distance_from_own": distance,
+                    "clockwise_distance_from_own": cw,
+                    "counter_clockwise_distance_from_own": ccw,
+                    "direction_from_own": clock_direction,
+                    "connected_age_ms": elapsed_ms(now, conn.connected_at),
+                    "last_rx_age_ms": elapsed_ms(now, conn.last_rx),
+                    "packets_rx": conn.packets_rx,
+                    "remote_version": conn.remote_version.map(|v| version_summary(&v)),
+                })
+            })
+            .collect();
+        let neighbor = |n: Option<(f64, SocketAddr, f64)>| {
+            n.map(|(distance_along, addr, shortest)| {
+                json!({
+                    "addr": addr,
+                    "location": location_from_socket_addr(&addr),
+                    "distance_along_ring": distance_along,
+                    "shortest_distance": shortest,
+                })
+            })
+        };
+        json!({
+            "own": {
+                "addr": self.own_addr,
+                "location": own,
+            },
+            "joined": self.join.joined,
+            "target_peer_count": TARGET_RING_PEERS,
+            "peer_count": peer_rows.len(),
+            "nearest_clockwise": neighbor(nearest_cw),
+            "nearest_counter_clockwise": neighbor(nearest_ccw),
+            "peers": peer_rows,
+        })
+    }
+
+    fn peers_snapshot(&self, now: Instant) -> Value {
+        let records: Vec<Value> = self
+            .book
+            .records()
+            .iter()
+            .map(|peer| {
+                let retry = self.retries.get(&peer.pubkey);
+                json!({
+                    "addr": peer.addr,
+                    "pubkey": peer.pubkey,
+                    "location": location_from_socket_addr(&peer.addr),
+                    "bootstrap": peer.bootstrap,
+                    "connected": self.connected.contains_key(&peer.addr),
+                    "last_success_unix": peer.last_success_unix,
+                    "failures": retry.map(|r| r.failures).unwrap_or(0),
+                    "next_retry_in_ms": retry
+                        .and_then(|r| r.next)
+                        .map(|t| remaining_ms(now, t)),
+                })
+            })
+            .collect();
+        json!({ "count": records.len(), "peers": records })
+    }
+
+    fn events_snapshot(&self, limit: usize) -> Value {
+        let limit = limit.clamp(1, MAX_EVENTS);
+        let mut events: Vec<_> = self.events.iter().rev().take(limit).collect();
+        events.reverse();
+        let events: Vec<Value> = events
+            .into_iter()
+            .map(|event| {
+                json!({
+                    "seq": event.seq,
+                    "uptime_ms": event.uptime_ms,
+                    "kind": event.kind,
+                    "message": event.message,
+                })
+            })
+            .collect();
+        json!({
+            "buffered": self.events.len(),
+            "total": self.next_event_seq.saturating_sub(1),
+            "events": events,
+        })
     }
 
     fn finish_local_get(&mut self, tx: &Transaction, error: Option<String>) {
@@ -1210,6 +1615,7 @@ impl Node {
                 state_hex: Some(hex::encode(state)),
                 key: op.result.key,
                 hops: op.result.hops,
+                data: None,
                 error: None,
             }
         } else if op.result.not_found {
@@ -1224,6 +1630,7 @@ impl Node {
                 state_hex: None,
                 key: op.result.key,
                 hops: op.result.hops,
+                data: None,
                 error: None,
             }
         } else if op.result.aborted {
@@ -1234,6 +1641,20 @@ impl Node {
         let mut client = op.client;
         if let Err(e) = api::write_response(&mut client, &response) {
             eprintln!("node: failed writing API response tx={}: {e}", tx.id);
+        } else if response.ok {
+            self.record_event(
+                "get_complete",
+                format!(
+                    "API GET tx={} found={} state_bytes={}",
+                    tx.id,
+                    response.found.unwrap_or(false),
+                    response
+                        .state_hex
+                        .as_ref()
+                        .map(|s| s.len() / 2)
+                        .unwrap_or(0)
+                ),
+            );
         }
     }
 
@@ -1288,6 +1709,10 @@ impl Node {
         let loc = location_from_socket_addr(&observed);
         if self.own_addr != Some(observed) {
             eprintln!("node: observed self={observed} ring_location={loc:.9}");
+            self.record_event(
+                "observed_self",
+                format!("observed self={observed} ring_location={loc:.9}"),
+            );
             self.own_addr = Some(observed);
             self.own_location = Some(loc);
         }
@@ -1309,6 +1734,14 @@ impl Node {
             location_from_socket_addr(&addr),
             self.ring_peer_count()
         );
+        self.record_event(
+            "peer_connected",
+            format!(
+                "ring peer addr={addr} pubkey={key_hex} location={:.6} ring_peers={}",
+                location_from_socket_addr(&addr),
+                self.ring_peer_count()
+            ),
+        );
         if self.join.acceptors.get(&addr) == Some(&pubkey) {
             self.join_succeeded(addr, now);
         }
@@ -1325,6 +1758,16 @@ impl Node {
                 self.own_location
                     .map(|l| format!("{l:.9}"))
                     .unwrap_or_else(|| "unknown".into())
+            );
+            self.record_event(
+                "ring_joined",
+                format!(
+                    "RING JOINED via={addr} ring_peers={} own_location={}",
+                    self.ring_peer_count(),
+                    self.own_location
+                        .map(|l| format!("{l:.9}"))
+                        .unwrap_or_else(|| "unknown".into())
+                ),
             );
         } else {
             eprintln!(
@@ -1388,9 +1831,17 @@ impl Node {
             return Ok(());
         }
         self.join.tx = Some(tx);
+        self.join.desired = Some(desired);
         self.join.deadline = Some(now + JOIN_TIMEOUT);
         self.join.acceptors.clear();
         self.join.next_attempt = None;
+        self.record_event(
+            "join_request",
+            format!(
+                "CONNECT tx={} via={gateway} own_location={own_location:.9} desired={desired:.9} attempt={}",
+                tx.id, self.join.attempts
+            ),
+        );
         eprintln!(
             "node: > CONNECT Request tx={} via={gateway} own_location={own_location:.9} desired_location={desired:.9} attempt={}",
             tx.id, self.join.attempts
@@ -1407,6 +1858,15 @@ impl Node {
                 tx.map(|t| t.id.to_string()).unwrap_or_default(),
                 self.join.acceptors.len(),
                 self.ring_peer_count()
+            );
+            self.record_event(
+                "join_timeout",
+                format!(
+                    "CONNECT tx={} timed out (acceptors={} ring_peers={})",
+                    tx.map(|t| t.id.to_string()).unwrap_or_default(),
+                    self.join.acceptors.len(),
+                    self.ring_peer_count()
+                ),
             );
             self.schedule_join_retry(now);
         }
@@ -1527,6 +1987,10 @@ impl Node {
         for (addr, pubkey) in disconnected {
             self.connected.remove(&addr);
             eprintln!("node: connection timed out peer={addr}");
+            self.record_event(
+                "connection_timeout",
+                format!("connection timed out peer={addr}"),
+            );
             if let Some(pubkey) = pubkey {
                 self.remote_failed(&hex::encode(pubkey), now);
             }
@@ -1621,6 +2085,14 @@ impl Node {
             hex::encode(remote_pubkey),
             location_from_socket_addr(&addr)
         );
+        self.record_event(
+            "dial",
+            format!(
+                "dialing peer={addr} pubkey={} location={:.6}",
+                hex::encode(remote_pubkey),
+                location_from_socket_addr(&addr)
+            ),
+        );
         self.expected_pubkeys.insert(addr, remote_pubkey);
         self.outbound.insert(
             addr,
@@ -1628,6 +2100,7 @@ impl Node {
                 remote_pubkey,
                 local_in_key,
                 intro,
+                started_at: now,
                 next_send: now,
                 deadline: now + HANDSHAKE_TIMEOUT,
             },
@@ -1658,14 +2131,34 @@ impl Node {
             delay.as_secs(),
             retry.failures
         );
-        if learned && retry.failures >= 3 {
+        let failures = retry.failures;
+        self.record_event(
+            "peer_retry",
+            format!(
+                "retry peer={pubkey_hex} in {}s (failures={failures})",
+                delay.as_secs()
+            ),
+        );
+        if learned && failures >= 3 {
             self.retries.remove(pubkey_hex);
             if self.book.remove_learned(pubkey_hex) {
                 let _ = self.book.save();
             }
             eprintln!("node: dropped unreachable learned peer={pubkey_hex} after 3 failures");
+            self.record_event(
+                "peer_dropped",
+                format!("dropped unreachable learned peer={pubkey_hex} after 3 failures"),
+            );
         }
     }
+}
+
+fn elapsed_ms(now: Instant, earlier: Instant) -> u64 {
+    now.saturating_duration_since(earlier).as_millis() as u64
+}
+
+fn remaining_ms(now: Instant, later: Instant) -> u64 {
+    later.saturating_duration_since(now).as_millis() as u64
 }
 
 fn parse_peer_location(peer: &PeerKeyLocation) -> Option<(SocketAddr, [u8; 32])> {
@@ -1800,6 +2293,23 @@ mod tests {
         pump_until(&mut a, &mut b, |a, b| {
             a.connected.contains_key(&b_addr) && !b.connected.is_empty()
         });
+        let status = a.status_snapshot(Instant::now());
+        assert_eq!(status["connections"]["established"], 1);
+        assert_eq!(status["connections"]["ring_peers"], 1);
+        assert_eq!(a.ring_snapshot(Instant::now())["peer_count"], 1);
+        assert_eq!(
+            a.connections_snapshot(Instant::now())["established"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            !a.events_snapshot(10)["events"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
         assert!(
             fs::read_to_string(dir_a.join("peers.json"))
                 .unwrap()

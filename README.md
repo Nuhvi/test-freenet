@@ -80,6 +80,25 @@ state is printed as text. Stop the node and start it again without `--seed`:
 it reloads the gateway and learned peers from `peers.json`, reconnects, and
 issues fresh CONNECT joins.
 
+The running node can be inspected through the same Unix socket; all query
+commands print JSON:
+
+```bash
+cargo run --release -- node status      --socket ./node-live/node.sock
+cargo run --release -- node connections --socket ./node-live/node.sock
+cargo run --release -- node ring        --socket ./node-live/node.sock
+cargo run --release -- node peers       --socket ./node-live/node.sock
+cargo run --release -- node events --limit 30 --socket ./node-live/node.sock
+```
+
+- `status`: identity, observed address/location, join state, counts, uptime.
+- `connections`: established links (direction, gateway/ring roles, versions,
+  packet counts, rx ages) and pending outbound/inbound/verifying handshakes.
+- `ring`: connected ring peers sorted by location, shortest and directional
+  distances from this node, nearest clockwise/counter-clockwise neighbors.
+- `peers`: persisted peer book, bootstrap flag, connection/retry state.
+- `events`: recent in-memory connection/join/GET transitions since startup.
+
 The node persists its identity (`identity.key`) and peer book (`peers.json`),
 accepts incoming transport handshakes, keeps ring connections alive with
 Ping/Pong, and retries bootstrap gateways. Learned non-gateway peers are

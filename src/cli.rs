@@ -47,6 +47,9 @@ fn print_help() {
     println!(
         "  test-freenet node get [options] <contract-id-base58>         # GET through running node"
     );
+    println!(
+        "  test-freenet node status|connections|ring|peers|events ...   # inspect running node"
+    );
     println!();
     println!(
         "Fetches a contract's state from Freenet gateways over UDP (no websocket),\n\
