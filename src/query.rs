@@ -33,7 +33,9 @@ pub(crate) struct StreamState {
 const WIRE_ZSTD_PREFIX: [u8; 4] = [1, 0, 0, 0];
 const WIRE_ZSTD_MAX_BYTES: usize = 16 * 1024 * 1024;
 
-fn maybe_decompress(wire: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, Box<dyn std::error::Error>> {
+pub(crate) fn maybe_decompress(
+    wire: &[u8],
+) -> Result<std::borrow::Cow<'_, [u8]>, Box<dyn std::error::Error>> {
     use std::io::Read;
     if !wire.starts_with(&WIRE_ZSTD_PREFIX) {
         return Ok(std::borrow::Cow::Borrowed(wire));

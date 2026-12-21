@@ -39,6 +39,15 @@ pub struct ConnectResponse {
     pub acceptor: PeerKeyLocation,
 }
 
+/// Appended fields of the QUIC-native CONNECT variants (freenet-core 0.2.17x).
+/// We still only use UDP, but must decode the variants so newer peers can send
+/// them instead of hitting a wire decode error.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct NativeOffer {
+    pub level: u8,
+    pub percent: u8,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ConnectMsg {
     Request {
@@ -60,5 +69,15 @@ pub enum ConnectMsg {
     ConnectFailed {
         id: Transaction,
         failed_acceptor_addr: SocketAddr,
+    },
+    RequestNative {
+        id: Transaction,
+        payload: ConnectRequest,
+        offer: NativeOffer,
+    },
+    ResponseNative {
+        id: Transaction,
+        payload: ConnectResponse,
+        decision: u8,
     },
 }

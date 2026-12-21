@@ -1,7 +1,7 @@
 # test-freenet
 
-A tiny, stateless UDP client that fetches a Freenet contract's state through
-public gateways. No local node or WebSocket API required.
+A tiny stateless UDP probe and a from-scratch experimental Freenet node. No
+WebSocket API is required.
 
 ## Usage
 
@@ -53,36 +53,40 @@ protocol-version compatibility check as freenet-core.
 Output is curl-like: valid UTF-8 is printed as-is, binary state as a hexdump
 preview, and `--raw` writes the exact bytes.
 
-## Experimental node slice
+## Experimental node
 
-```bash
-cargo run --release -- node --listen 127.0.0.1:40100 --data-dir ./node-b
-# copy the printed pubkey, then in another terminal:
-cargo run --release -- node --listen 127.0.0.1:40101 --data-dir ./node-a \
-  --seed 127.0.0.1:40100,<node-b-pubkey-hex>
-```
-
-Use `--listen 0.0.0.0:0` (the default) when dialing public peers. A loopback
-listener cannot reach non-loopback seeds. The first live check is:
+Start a node with a live gateway seed:
 
 ```bash
 cargo run --release -- node --data-dir ./node-live \
   --seed 5.9.111.215:31337,25836988b1d2449f7971a3c553dc896619a170d9c6ad46e75c2443778d70585a
 ```
 
-Look for `handshake ack`, `connected ... verified=true`, and `saved peer` in
-the output, then inspect `./node-live/peers.json`. Stop the node and start it
-again without `--seed`; it reloads the gateway from the peer book and redials
-it. This verifies the transport handshake only; the node does not yet send a
-CONNECT join or participate in the ring, so gateways may eventually drop it.
+Keep it running. The node dials the gateway, sends `CONNECT`, dials returned
+acceptors, and logs `*** RING JOINED ***` once an acceptor connection is
+verified. Failed join attempts use bounded backoff and random targets after the
+first try; `ConnectFailed` is sent for unreachable acceptors. The process logs
+a periodic status line while alive.
 
-This first slice only exercises the transport/peer layer. It persists a node
-identity and a peer book (`identity.key`, `peers.json`), accepts and initiates
-the UDP handshake, confirms liveness with Ping/Pong, and redials saved peers
-after a restart. Inbound peers cannot yet be saved by public key because the
-transport handshake does not carry the peer's static key. There is no ring,
-routing, storage, or DHT behavior yet, and a running node must be restarted
-cold for code changes.
+In another terminal, make a GET through the running node's Unix socket:
+
+```bash
+cargo run --release -- node get --socket ./node-live/node.sock <contract-id-base58>
+```
+
+The node picks the connected peer closest to the contract's ring location and
+returns the state to the client process. Binary state is printed as hex; UTF-8
+state is printed as text. Stop the node and start it again without `--seed`:
+it reloads the gateway and learned peers from `peers.json`, reconnects, and
+issues fresh CONNECT joins.
+
+The node persists its identity (`identity.key`) and peer book (`peers.json`),
+accepts incoming transport handshakes, keeps ring connections alive with
+Ping/Pong, and retries bootstrap gateways. Learned non-gateway peers are
+dropped after three failed reconnects. It rejects incoming CONNECT requests,
+does not store or host contracts, and ignores background DHT maintenance
+messages. Incoming GET requests are forwarded when possible. Treat this as an
+experimental wire-level node, not a full storage/ring participant.
 
 ## Notes
 

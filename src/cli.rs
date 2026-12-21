@@ -41,7 +41,12 @@ fn print_help() {
     println!(
         "  test-freenet connect [options] [<contract-id-base58|location|self>] # CONNECT probe"
     );
-    println!("  test-freenet node [options]                                  # minimal node slice");
+    println!(
+        "  test-freenet node [options]                                  # experimental UDP node"
+    );
+    println!(
+        "  test-freenet node get [options] <contract-id-base58>         # GET through running node"
+    );
     println!();
     println!(
         "Fetches a contract's state from Freenet gateways over UDP (no websocket),\n\
@@ -260,7 +265,7 @@ pub fn parse() -> Result<Option<Invocation>, BoxError> {
     }))
 }
 
-fn bs58_decode(s: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+pub(crate) fn bs58_decode(s: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     const ALPHABET: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
     let mut result: Vec<u8> = vec![0];
     for c in s.bytes() {

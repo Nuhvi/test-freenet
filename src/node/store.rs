@@ -62,12 +62,20 @@ pub fn load_or_create_identity(data_dir: &Path) -> Result<Identity, BoxError> {
     Ok(Identity { secret, public })
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerRecord {
     pub addr: SocketAddr,
     pub pubkey: String,
     #[serde(default)]
     pub last_success_unix: Option<u64>,
+    /// Configured bootstrap seeds stay pinned. Learned ring peers are retried
+    /// too, but are not required to discover the network.
+    #[serde(default = "default_true")]
+    pub bootstrap: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -108,20 +116,32 @@ impl PeerBook {
     }
 
     pub fn add_seed(&mut self, addr: SocketAddr, pubkey: [u8; 32]) -> bool {
-        let pubkey = hex::encode(pubkey);
+        self.observe(addr, &hex::encode(pubkey), true)
+    }
+
+    /// Record or refresh a peer. Bootstrap pins are never downgraded by a
+    /// later learned observation.
+    pub fn observe(&mut self, addr: SocketAddr, pubkey: &str, bootstrap: bool) -> bool {
         if let Some(peer) = self.peers.iter_mut().find(|p| p.pubkey == pubkey) {
-            if peer.addr == addr {
-                return false;
-            }
+            let changed = peer.addr != addr || (bootstrap && !peer.bootstrap);
             peer.addr = addr;
-            return true;
+            peer.bootstrap |= bootstrap;
+            return changed;
         }
         self.peers.push(PeerRecord {
             addr,
-            pubkey,
+            pubkey: pubkey.to_owned(),
             last_success_unix: None,
+            bootstrap,
         });
         true
+    }
+
+    pub fn remove_learned(&mut self, pubkey: &str) -> bool {
+        let before = self.peers.len();
+        self.peers
+            .retain(|peer| peer.bootstrap || peer.pubkey != pubkey);
+        self.peers.len() != before
     }
 
     pub fn mark_success(&mut self, pubkey: &str, addr: SocketAddr) -> bool {

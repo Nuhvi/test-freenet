@@ -46,7 +46,9 @@ pub(crate) fn fmt_peer(p: &PeerKeyLocation) -> String {
 pub(crate) fn connect_msg_tx(msg: &ConnectMsg) -> Transaction {
     match msg {
         ConnectMsg::Request { id, .. }
+        | ConnectMsg::RequestNative { id, .. }
         | ConnectMsg::Response { id, .. }
+        | ConnectMsg::ResponseNative { id, .. }
         | ConnectMsg::ObservedAddress { id, .. }
         | ConnectMsg::Rejected { id, .. }
         | ConnectMsg::ConnectFailed { id, .. } => *id,
@@ -67,7 +69,7 @@ pub(crate) fn handle_connect(
             );
             false
         }
-        ConnectMsg::Response { id, payload } => {
+        ConnectMsg::Response { id, payload } | ConnectMsg::ResponseNative { id, payload, .. } => {
             let acceptor = fmt_peer(&payload.acceptor);
             clog!(
                 "< connect {} tx={} from={from_addr} acceptor=({acceptor})",
@@ -111,7 +113,7 @@ pub(crate) fn handle_connect(
                 false
             }
         }
-        ConnectMsg::Request { id, payload } => {
+        ConnectMsg::Request { id, payload } | ConnectMsg::RequestNative { id, payload, .. } => {
             vlog!(
                 "< connect Request tx={} from={from_addr} desired={}",
                 id.id,
